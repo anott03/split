@@ -2,15 +2,6 @@ import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import * as schema from "@/lib/schema";
 
-// `wrangler.jsonc` declares a D1 binding called `DB`. Run `pnpm cf-typegen`
-// to regenerate `cloudflare-env.d.ts` so `CloudflareEnv` picks it up; this
-// augmentation makes the binding known to TS until that happens.
-declare global {
-	interface CloudflareEnv {
-		DB: D1Database;
-	}
-}
-
 type Database = DrizzleD1Database<typeof schema>;
 
 let cached: Database | undefined;

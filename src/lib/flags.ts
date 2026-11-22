@@ -1,15 +1,5 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 
-// `wrangler.jsonc` declares a Flagship binding called `FLAGS`. Run
-// `pnpm cf-typegen` to regenerate `cloudflare-env.d.ts` so `CloudflareEnv`
-// picks it up; this augmentation makes the binding known to TS until that
-// happens. (Same pattern as the D1 `DB` augmentation in `src/lib/db.ts`.)
-declare global {
-	interface CloudflareEnv {
-		FLAGS: Flagship;
-	}
-}
-
 // Boolean flag managed in the Flagship dashboard (Compute → Flagship).
 const SIGN_UP_ENABLED_FLAG = "sign-up-enabled";
 
