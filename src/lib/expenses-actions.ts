@@ -2,9 +2,8 @@
 
 import { eq, inArray } from "drizzle-orm";
 import { Effect, Result, Schema } from "effect";
-import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
-import { auth } from "@/lib/auth";
+import { requireCurrentUser } from "@/lib/current-user";
 import { db } from "@/lib/db";
 import { expense, expenseSplit, groupMember, user } from "@/lib/schema";
 import {
@@ -17,14 +16,6 @@ import { firstIssueMessage } from "@/lib/parse-input";
 import { and } from "drizzle-orm";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
-
-async function requireSession() {
-	const session = await auth.api.getSession({ headers: await headers() });
-	if (!session) {
-		throw new Error("Not authenticated");
-	}
-	return session;
-}
 
 /**
  * Returns true if every user id is a member of the given group.
@@ -49,9 +40,9 @@ async function allUsersInGroup(
 export async function createExpenseAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -63,7 +54,7 @@ export async function createExpenseAction(
 	const data = parsed.success;
 
 	// Caller must be a member of the target group.
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, data.groupId)))) {
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, data.groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
@@ -118,9 +109,9 @@ export async function createExpenseAction(
 export async function updateExpenseAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -146,7 +137,7 @@ export async function updateExpenseAction(
 	if (groupId !== data.groupId) {
 		return { ok: false, error: "Expense does not belong to this group" };
 	}
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
@@ -197,9 +188,9 @@ export async function updateExpenseAction(
 }
 
 export async function deleteExpenseAction(id: string): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -218,7 +209,7 @@ export async function deleteExpenseAction(id: string): Promise<ActionResult> {
 		return { ok: false, error: "Expense not found" };
 	}
 	const groupId = target[0].groupId;
-	if (groupId && !(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
+	if (groupId && !(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
@@ -230,9 +221,9 @@ export async function deleteExpenseAction(id: string): Promise<ActionResult> {
 export async function createSettlementAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -245,7 +236,7 @@ export async function createSettlementAction(
 	}
 	const data = parsed.success;
 
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, data.groupId)))) {
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, data.groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 

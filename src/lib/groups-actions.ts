@@ -2,9 +2,9 @@
 
 import { and, eq } from "drizzle-orm";
 import { Effect, Result, Schema } from "effect";
-import { cookies, headers } from "next/headers";
+import { cookies } from "next/headers";
 import { revalidatePath } from "next/cache";
-import { auth } from "@/lib/auth";
+import { requireCurrentUser } from "@/lib/current-user";
 import { db } from "@/lib/db";
 import { group, groupMember, user } from "@/lib/schema";
 import { ACTIVE_GROUP_COOKIE, isGroupMember } from "@/lib/groups";
@@ -13,12 +13,6 @@ import { firstIssueMessage } from "@/lib/parse-input";
 export type ActionResult<T = undefined> =
 	| { ok: true; data?: T }
 	| { ok: false; error: string };
-
-async function requireSession() {
-	const session = await auth.api.getSession({ headers: await headers() });
-	if (!session) throw new Error("Not authenticated");
-	return session;
-}
 
 const createGroupSchema = Schema.Struct({
 	name: Schema.Trim.check(
@@ -33,9 +27,9 @@ const createGroupSchema = Schema.Struct({
 export async function createGroupAction(
 	input: unknown,
 ): Promise<ActionResult<{ groupId: string }>> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -52,14 +46,14 @@ export async function createGroupAction(
 	// The creator is always a member. Dedupe in case they were also passed in
 	// the explicit member list.
 	const membershipUserIds = Array.from(
-		new Set([session.user.id, ...memberUserIds]),
+		new Set([currentUser.id, ...memberUserIds]),
 	);
 
 	await db.batch([
 		db.insert(group).values({
 			id: groupId,
 			name,
-			createdByUserId: session.user.id,
+			createdByUserId: currentUser.id,
 			createdAt: now,
 			updatedAt: now,
 		}),
@@ -95,9 +89,9 @@ const memberMutationSchema = Schema.Struct({
 export async function addGroupMemberAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -109,7 +103,7 @@ export async function addGroupMemberAction(
 	const { groupId, userId } = parsed.success;
 
 	// Authorization: the caller must already be a member of the group.
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
@@ -142,9 +136,9 @@ export async function addGroupMemberAction(
 export async function removeGroupMemberAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -155,7 +149,7 @@ export async function removeGroupMemberAction(
 	}
 	const { groupId, userId } = parsed.success;
 
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
@@ -188,9 +182,9 @@ const setActiveSchema = Schema.Struct({
 export async function setActiveGroupAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
+	let currentUser;
 	try {
-		session = await requireSession();
+		currentUser = await requireCurrentUser();
 	} catch {
 		return { ok: false, error: "Not authenticated" };
 	}
@@ -201,7 +195,7 @@ export async function setActiveGroupAction(
 	}
 	const { groupId } = parsed.success;
 
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
 	}
 

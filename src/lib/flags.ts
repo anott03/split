@@ -4,7 +4,7 @@ import { getCloudflareContext } from "@opennextjs/cloudflare";
 const SIGN_UP_ENABLED_FLAG = "sign-up-enabled";
 
 /**
- * Whether visitors may create new accounts.
+ * Whether a newly seen Access identity may create an account.
  *
  * Evaluated server-side through the Cloudflare Flagship binding. The
  * attempted email is passed as the `userId` targeting attribute, so
@@ -26,7 +26,6 @@ export async function isSignUpEnabled(email?: string): Promise<boolean> {
 		return await flags.getBooleanValue(SIGN_UP_ENABLED_FLAG, true, context);
 	} catch {
 		// Flagship unreachable or misconfigured: fall back to open sign-up
-		// rather than taking down the sign-in page or auth routes.
 		return true;
 	}
 }

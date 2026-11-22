@@ -13,10 +13,6 @@ function getDb(): Database {
 	return cached;
 }
 
-// better-auth's drizzleAdapter expects a Drizzle instance synchronously at
-// import time, but D1 bindings are only available inside a request scope on
-// Cloudflare Workers. Proxy method/property access so the underlying Drizzle
-// instance is constructed lazily on first use.
 export const db = new Proxy({} as Database, {
 	get(_target, prop, receiver) {
 		const target = getDb();

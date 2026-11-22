@@ -3,14 +3,14 @@
 ## Project Shape
 - Single-package `pnpm` app: Next.js 16 App Router + React 19, deployed to Cloudflare Workers by Alchemy v2 (`alchemy.run.ts`, `Cloudflare.Website.Nextjs`, which builds through OpenNext).
 - Runtime data is Cloudflare D1 via Drizzle; the schema source of truth is `src/lib/schema.ts`.
-- Main app flow: `src/app/page.tsx` validates the Better Auth session, loads the active group/expenses/balances, and renders `src/components/dashboard.tsx`.
+- Main app flow: `src/app/page.tsx` resolves the Cloudflare Access user via `getCurrentUser()`, loads the active group/expenses/balances, and renders `src/components/dashboard.tsx`.
 - Server mutations live in `src/lib/*-actions.ts` and must validate session plus group membership before touching D1.
 
 ## Commands
 - Install/use dependencies with `pnpm`; `pnpm-lock.yaml` is the lockfile.
 - Dev server: `pnpm dev` runs `alchemy dev` (`next dev` in HMR mode with bindings proxied onto `getCloudflareContext()`, using the preview D1/Flagship lookups).
 - Reliable local verification: `pnpm exec tsc --noEmit` and `pnpm build`.
-- Plan/deploy: `pnpm plan` / `pnpm deploy` (stage `prod`), `pnpm plan:preview` / `pnpm deploy:preview` (stage `preview`). Never deploy without explicit permission; run the matching plan first.
+- Plan/deploy: `pnpm plan` / `pnpm deploy` (stage `prod`), `pnpm plan:preview` / `pnpm deploy:preview` (stage `preview`), `pnpm plan:access` / `pnpm deploy:access` (stage `access`). Never deploy without explicit permission; run the matching plan first.
 - Migrations: `pnpm db:generate` writes SQL into `drizzle/`. `drizzle/0000_baseline.sql` reflects the schema that already exists in the deployed databases.
 
 ## Current Tooling Gotchas
@@ -19,17 +19,19 @@
 - There is no test runner or test script configured; do not invent one.
 
 ## Cloudflare / Alchemy Notes
-- Stages: `prod` adopts the existing `split` Worker and `split.twdl.us` domain; `preview` deploys a Worker Preview of `split`; `dev_*` (from `alchemy dev`) is local only. Other stage names throw.
+- Stages: `prod` adopts the existing `split` Worker and `split.twdl.us` domain; `preview` deploys a Worker Preview of `split`; `access` owns the Cloudflare Access application; `dev_*` (from `alchemy dev`) is local only. Other stage names throw.
 - Deployed D1 databases and Flagship apps are bound with `.lookup(...)`: Alchemy never creates, migrates, updates, or deletes them. Do not convert them into managed resources; they hold production data.
 - State lives in the Cloudflare state store (`Cloudflare.state()`); the first `plan`/`deploy` bootstraps an `alchemy-state-store` Worker in the account.
-- `BETTER_AUTH_SECRET` is a Worker secret set outside Alchemy (`wrangler secret put`); Alchemy preserves secrets it did not upload.
+- The `split` Worker (prod and preview URLs) is gated by the `split` Access application, deployed by the `access` stage via `worker`/`preview_worker` destinations: "everyone" policy, one-time PIN IdP only (looked up, not managed). The app stages look the application up by name to bind `ACCESS_AUD`, so deploy `access` first.
 - The D1 binding is named `DB`; `src/lib/db.ts` lazily proxies Drizzle because bindings are only available in request scope on Workers.
 - `cloudflare-env.d.ts` extends `CloudflareEnv` with `WebsiteEnv` inferred from `alchemy.run.ts`; add bindings there, not by hand. Runtime types come from `@cloudflare/workers-types`.
 
-## Next/Auth Quirks
-- Keep `src/middleware.ts` as `middleware.ts` with `runtime: "experimental-edge"`. The comments document an OpenNext/Next 16 workaround; renaming it to `proxy.ts` breaks Cloudflare edge runtime support.
-- Middleware only checks for the Better Auth session cookie as a fast gate. Server components and route handlers must still call `auth.api.getSession()` for real authorization.
-- Auth routes are in `src/app/api/auth/[...all]/route.ts`; Better Auth is configured in `src/lib/auth.ts` with the Drizzle adapter.
+## Auth
+- Identity comes from the Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`), verified with `jose` against `ACCESS_TEAM_DOMAIN` (read by Alchemy from `.env`/process env at deploy time; not committed) and `ACCESS_AUD` in `src/lib/current-user.ts`. `ctx.access` is not usable: Workers with Static Assets run behind a router that does not forward it. Server components use `getCurrentUser()`; server actions use `requireCurrentUser()`.
+- Users are matched to existing `user` rows by lowercased email, so pre-Access accounts keep their ids. Unknown emails create a `user` + `user_data` row only when the `sign-up-enabled` Flagship flag allows it.
+- In local dev there is no Access edge; set `SPLIT_DEV_EMAIL` in `.env.local` to act as that user (only honored when `NODE_ENV=development`).
+- Sign out is a link to `/cdn-cgi/access/logout`.
+- The Better Auth `session`, `account`, and `verification` tables still exist in D1 but are unused.
 
 ## App Conventions
 - Group selection is stored in the `split.active_group` HTTP-only cookie; use helpers in `src/lib/groups.ts` instead of duplicating cookie logic.

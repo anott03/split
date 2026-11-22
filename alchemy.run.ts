@@ -1,6 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
 import { Stack } from "alchemy/Stack";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 
 const WORKER_NAME = "split";
@@ -26,14 +27,35 @@ const previewResources = {
 	flagshipAppId: "9d30902d-9bb8-4983-8ef7-1bf0259019a3",
 };
 
-const bindings = (
-	resources: { databaseId: string; flagshipAppId: string },
-	authUrl: string,
-) => ({
+const bindings = (resources: {
+	databaseId: string;
+	flagshipAppId: string;
+}) => ({
 	DB: Cloudflare.D1.Database.lookup({ databaseId: resources.databaseId }),
 	FLAGS: Cloudflare.Flagship.App.lookup({ appId: resources.flagshipAppId }),
 	IMAGES: Cloudflare.Images.Images("IMAGES"),
-	BETTER_AUTH_URL: authUrl,
+	ACCESS_TEAM_DOMAIN: Config.String("ACCESS_TEAM_DOMAIN"),
+	ACCESS_AUD: Cloudflare.Access.Application.lookup({ name: WORKER_NAME }).aud,
+});
+
+const AccessApplication = Effect.gen(function* () {
+	const oneTimePin = Cloudflare.Access.IdentityProvider.lookup({
+		type: "onetimepin",
+	});
+	const worker = Cloudflare.Worker.lookup({ name: WORKER_NAME });
+
+	return yield* Cloudflare.Access.Application("Access", {
+		type: "self_hosted",
+		name: WORKER_NAME,
+		destinations: [
+			{ type: "worker", workerId: worker.workerId },
+			{ type: "preview_worker", workerId: worker.workerId },
+		],
+		policies: [{ decision: "allow", include: ["everyone"] }],
+		allowedIdps: [oneTimePin.identityProviderId],
+		autoRedirectToIdentity: true,
+		sessionDuration: "720h",
+	});
 });
 
 export const Website = Cloudflare.Website.Nextjs(
@@ -42,7 +64,7 @@ export const Website = Cloudflare.Website.Nextjs(
 		if (stage === "prod") {
 			return {
 				name: WORKER_NAME,
-				env: bindings(prodResources, `https://${DOMAIN}`),
+				env: bindings(prodResources),
 				compatibility,
 				observability,
 				domain: { name: DOMAIN, zoneName: "twdl.us" },
@@ -51,7 +73,7 @@ export const Website = Cloudflare.Website.Nextjs(
 		}
 		if (stage === "preview") {
 			return {
-				env: bindings(previewResources, `https://${DOMAIN}`),
+				env: bindings(previewResources),
 				compatibility,
 				observability,
 				preview: { of: WORKER_NAME },
@@ -59,13 +81,13 @@ export const Website = Cloudflare.Website.Nextjs(
 		}
 		if (stage.startsWith("dev_")) {
 			return {
-				env: bindings(previewResources, `http://localhost:${DEV_PORT}`),
+				env: bindings(previewResources),
 				compatibility,
 				dev: { mode: "hmr" as const, port: DEV_PORT },
 			};
 		}
 		throw new Error(
-			`Unknown stage "${stage}". Use --stage prod, --stage preview, or alchemy dev.`,
+			`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
 		);
 	}),
 );
@@ -79,6 +101,11 @@ export default Alchemy.Stack(
 		state: Cloudflare.state(),
 	},
 	Effect.gen(function* () {
+		const { stage } = yield* Stack;
+		if (stage === "access") {
+			const app = yield* AccessApplication;
+			return { url: app.domain };
+		}
 		const site = yield* Website;
 		return { url: site.url };
 	}),

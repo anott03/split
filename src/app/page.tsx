@@ -1,6 +1,4 @@
-import { headers } from "next/headers";
-import { redirect } from "next/navigation";
-import { auth } from "@/lib/auth";
+import { getCurrentUser } from "@/lib/current-user";
 import {
 	computeBalances,
 	listExpenses,
@@ -15,19 +13,19 @@ import {
 } from "@/lib/groups";
 import { Dashboard } from "@/components/dashboard";
 import { NoGroupEmptyState } from "@/components/no-group-empty-state";
+import { AccessDenied } from "@/components/access-denied";
 import { Effect } from "effect";
 
 export default async function Home() {
-	const session = await auth.api.getSession({ headers: await headers() });
-	if (!session) {
-		redirect("/signin");
+	const result = await getCurrentUser();
+	if (result.status === "unauthenticated") {
+		return <AccessDenied reason="unauthenticated" />;
+	}
+	if (result.status === "sign-up-disabled") {
+		return <AccessDenied reason="sign-up-disabled" email={result.email} />;
 	}
 
-	const currentUser: UserSummary = {
-		id: session.user.id,
-		name: session.user.name,
-		email: session.user.email,
-	};
+	const currentUser: UserSummary = result.user;
 
 	const { activeGroup, groups, allUsers } = await Effect.runPromise(
         Effect.gen(function* () {
