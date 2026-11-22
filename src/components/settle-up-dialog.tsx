@@ -3,9 +3,9 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Controller, useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { effectTsResolver } from "@hookform/resolvers/effect-ts";
 import { toast } from "sonner";
-import { z } from "zod";
+import { Schema } from "effect";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -30,27 +30,29 @@ import { createSettlementAction } from "@/lib/expenses-actions";
 import type { UserSummary } from "@/lib/expenses";
 import { parseDollarsToCents } from "@/lib/format";
 
-const formSchema = z
-	.object({
-		fromUserId: z.string().min(1, "Select who is paying"),
-		toUserId: z.string().min(1, "Select who is being paid"),
-		amount: z
-			.string()
-			.min(1, "Amount is required")
-			.refine(
-				(v) => {
-					const cents = parseDollarsToCents(v);
-					return cents !== null && cents > 0;
-				},
-				{ message: "Enter a positive dollar amount" },
-			),
-	})
-	.refine((v) => v.fromUserId !== v.toUserId, {
-		message: "From and to must be different users",
-		path: ["toUserId"],
-	});
+const formSchema = Schema.Struct({
+	fromUserId: Schema.String.pipe(
+		Schema.minLength(1, { message: () => "Select who is paying" }),
+	),
+	toUserId: Schema.String.pipe(
+		Schema.minLength(1, { message: () => "Select who is being paid" }),
+	),
+	amount: Schema.String.pipe(
+		Schema.minLength(1, { message: () => "Amount is required" }),
+		Schema.filter((v) => {
+			const cents = parseDollarsToCents(v);
+			return (cents !== null && cents > 0) || "Enter a positive dollar amount";
+		}),
+	),
+}).pipe(
+	Schema.filter((v) =>
+		v.fromUserId !== v.toUserId
+			? undefined
+			: { path: ["toUserId"], message: "From and to must be different users" },
+	),
+);
 
-type FormValues = z.infer<typeof formSchema>;
+type FormValues = typeof formSchema.Type;
 
 export type SettleUpPrefill = {
 	fromUserId?: string;
@@ -82,7 +84,7 @@ export function SettleUpDialog({
 		reset,
 		formState: { errors, isSubmitting },
 	} = useForm<FormValues>({
-		resolver: zodResolver(formSchema),
+		resolver: effectTsResolver(formSchema),
 		defaultValues: {
 			fromUserId: prefill?.fromUserId ?? "",
 			toUserId: prefill?.toUserId ?? "",

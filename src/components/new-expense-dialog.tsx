@@ -9,11 +9,11 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import { Controller, useForm, useWatch } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { effectTsResolver } from "@hookform/resolvers/effect-ts";
 import { format } from "date-fns";
 import { CalendarIcon, Pencil, Plus } from "lucide-react";
 import { toast } from "sonner";
-import { z } from "zod";
+import { Schema } from "effect";
 
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
@@ -58,62 +58,61 @@ import { cn } from "@/lib/utils";
 // Client-side form schema. The participants field is the source of truth
 // for who is included in the split; the manualSplits map carries the
 // user-entered cent values only when mode === "manual".
-const formSchema = z
-	.object({
-		description: z.string().trim().min(1, "Description is required").max(200),
-		amount: z
-			.string()
-			.min(1, "Amount is required")
-			.refine(
-				(v) => {
-					const cents = parseDollarsToCents(v);
-					return cents !== null && cents > 0;
-				},
-				{ message: "Enter a positive dollar amount" },
-			),
-		transactionDate: z
-			.date()
-			.refine((date) => !Number.isNaN(date.getTime()), {
-				message: "Select a valid transaction date",
-			}),
-		paidByUserId: z.string().min(1, "Select who paid"),
-		participantIds: z
-			.array(z.string())
-			.min(1, "Select at least one participant"),
-		mode: z.enum(["equal", "manual"]),
-		manualSplits: z.record(z.string(), z.string()),
-	})
-	.superRefine((value, ctx) => {
+const formSchema = Schema.Struct({
+	description: Schema.Trim.pipe(
+		Schema.minLength(1, { message: () => "Description is required" }),
+		Schema.maxLength(200),
+	),
+	amount: Schema.String.pipe(
+		Schema.minLength(1, { message: () => "Amount is required" }),
+		Schema.filter((v) => {
+			const cents = parseDollarsToCents(v);
+			return (cents !== null && cents > 0) || "Enter a positive dollar amount";
+		}),
+	),
+	transactionDate: Schema.ValidDateFromSelf.annotations({
+		message: () => "Select a valid transaction date",
+	}),
+	paidByUserId: Schema.String.pipe(
+		Schema.minLength(1, { message: () => "Select who paid" }),
+	),
+	participantIds: Schema.mutable(Schema.Array(Schema.String)).pipe(
+		Schema.minItems(1, { message: () => "Select at least one participant" }),
+	),
+	mode: Schema.Literal("equal", "manual"),
+	manualSplits: Schema.mutable(
+		Schema.Record({ key: Schema.String, value: Schema.String }),
+	),
+}).pipe(
+	Schema.filter((value) => {
 		const totalCents = parseDollarsToCents(value.amount);
-		if (totalCents === null) return;
+		if (totalCents === null) return undefined;
 
-		if (value.mode !== "manual") return;
+		if (value.mode !== "manual") return undefined;
 
-		// Validate each manual entry parses and is positive.
 		let sum = 0;
 		for (const userId of value.participantIds) {
 			const raw = value.manualSplits[userId] ?? "";
 			const cents = parseDollarsToCents(raw);
 			if (cents === null || cents <= 0) {
-				ctx.addIssue({
-					code: "custom",
+				return {
 					path: ["manualSplits", userId],
 					message: "Enter a positive amount",
-				});
-				return;
+				};
 			}
 			sum += cents;
 		}
 		if (sum !== totalCents) {
-			ctx.addIssue({
-				code: "custom",
+			return {
 				path: ["manualSplits"],
 				message: `Splits sum to ${formatCents(sum)} but total is ${formatCents(totalCents)}`,
-			});
+			};
 		}
-	});
+		return undefined;
+	}),
+);
 
-type FormValues = z.infer<typeof formSchema>;
+type FormValues = typeof formSchema.Type;
 
 type Props = {
 	users: UserSummary[];
@@ -245,7 +244,7 @@ function ExpenseDialog({
 	}
 
 	const form = useForm<FormValues>({
-		resolver: zodResolver(formSchema),
+		resolver: effectTsResolver(formSchema),
 		defaultValues: getDefaultValues(),
 		mode: "onChange",
 	});

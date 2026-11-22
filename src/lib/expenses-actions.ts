@@ -1,7 +1,7 @@
 "use server";
 
 import { eq, inArray } from "drizzle-orm";
-import { Effect } from "effect";
+import { Effect, Either, Schema } from "effect";
 import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { auth } from "@/lib/auth";
@@ -13,6 +13,7 @@ import {
 	updateExpenseInputSchema,
 } from "@/lib/expenses-schema";
 import { isGroupMember } from "@/lib/groups";
+import { firstIssueMessage } from "@/lib/parse-input";
 import { and } from "drizzle-orm";
 
 export type ActionResult = { ok: true } | { ok: false; error: string };
@@ -55,14 +56,11 @@ export async function createExpenseAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = createExpenseInputSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
+	const parsed = Schema.decodeUnknownEither(createExpenseInputSchema)(input);
+	if (Either.isLeft(parsed)) {
+		return { ok: false, error: firstIssueMessage(parsed.left) };
 	}
-	const data = parsed.data;
+	const data = parsed.right;
 
 	// Caller must be a member of the target group.
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, data.groupId)))) {
@@ -127,14 +125,11 @@ export async function updateExpenseAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = updateExpenseInputSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
+	const parsed = Schema.decodeUnknownEither(updateExpenseInputSchema)(input);
+	if (Either.isLeft(parsed)) {
+		return { ok: false, error: firstIssueMessage(parsed.left) };
 	}
-	const data = parsed.data;
+	const data = parsed.right;
 
 	const target = await db
 		.select({ id: expense.id, groupId: expense.groupId })
@@ -242,14 +237,13 @@ export async function createSettlementAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = createSettlementInputSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
+	const parsed = Schema.decodeUnknownEither(createSettlementInputSchema)(
+		input,
+	);
+	if (Either.isLeft(parsed)) {
+		return { ok: false, error: firstIssueMessage(parsed.left) };
 	}
-	const data = parsed.data;
+	const data = parsed.right;
 
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, data.groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };

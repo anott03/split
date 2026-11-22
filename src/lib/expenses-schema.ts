@@ -1,60 +1,71 @@
-import { z } from "zod";
+import { Schema } from "effect";
 
-export const splitInputSchema = z.object({
-	userId: z.string().min(1),
-	amountCents: z.number().int().positive(),
-});
+const requiredId = (message: string) =>
+	Schema.String.pipe(Schema.minLength(1, { message: () => message }));
 
-const transactionDateSchema = z.coerce.date().refine(
-	(date) => !Number.isNaN(date.getTime()),
-	"Select a valid transaction date",
+const positiveCents = Schema.Number.pipe(
+	Schema.int({ message: () => "Amount must be a whole number of cents" }),
+	Schema.positive({ message: () => "Amount must be greater than zero" }),
 );
 
-export const createExpenseInputSchema = z
-	.object({
-		groupId: z.string().min(1, "Missing group"),
-		description: z.string().trim().min(1, "Description is required").max(200),
-		amountCents: z
-			.number()
-			.int("Amount must be a whole number of cents")
-			.positive("Amount must be greater than zero"),
-		transactionDate: transactionDateSchema,
-		paidByUserId: z.string().min(1, "Select who paid"),
-		splits: z.array(splitInputSchema).min(1, "Add at least one participant"),
-	})
-	.refine(
-		(value) =>
-			value.splits.reduce((sum, s) => sum + s.amountCents, 0) ===
-			value.amountCents,
-		{ message: "Split amounts must sum to the total", path: ["splits"] },
-	)
-	.refine(
-		(value) =>
-			new Set(value.splits.map((s) => s.userId)).size === value.splits.length,
-		{ message: "Each participant may only appear once", path: ["splits"] },
-	);
-
-export type CreateExpenseInput = z.infer<typeof createExpenseInputSchema>;
-
-export const updateExpenseInputSchema = createExpenseInputSchema.extend({
-	id: z.string().min(1, "Missing expense"),
+export const splitInputSchema = Schema.Struct({
+	userId: Schema.String.pipe(Schema.minLength(1)),
+	amountCents: Schema.Number.pipe(Schema.int(), Schema.positive()),
 });
 
-export type UpdateExpenseInput = z.infer<typeof updateExpenseInputSchema>;
+const expenseFields = {
+	groupId: requiredId("Missing group"),
+	description: Schema.Trim.pipe(
+		Schema.minLength(1, { message: () => "Description is required" }),
+		Schema.maxLength(200),
+	),
+	amountCents: positiveCents,
+	transactionDate: Schema.Date.annotations({
+		message: () => "Select a valid transaction date",
+	}),
+	paidByUserId: requiredId("Select who paid"),
+	splits: Schema.Array(splitInputSchema).pipe(
+		Schema.minItems(1, { message: () => "Add at least one participant" }),
+	),
+};
 
-export const createSettlementInputSchema = z
-	.object({
-		groupId: z.string().min(1, "Missing group"),
-		fromUserId: z.string().min(1, "Select who is paying"),
-		toUserId: z.string().min(1, "Select who is being paid"),
-		amountCents: z
-			.number()
-			.int("Amount must be a whole number of cents")
-			.positive("Amount must be greater than zero"),
-	})
-	.refine((v) => v.fromUserId !== v.toUserId, {
-		message: "From and to must be different users",
-		path: ["toUserId"],
-	});
+type ExpenseFields = Schema.Struct.Type<typeof expenseFields>;
 
-export type CreateSettlementInput = z.infer<typeof createSettlementInputSchema>;
+const splitsSumToTotal = (value: ExpenseFields) =>
+	value.splits.reduce((sum, s) => sum + s.amountCents, 0) === value.amountCents
+		? undefined
+		: { path: ["splits"], message: "Split amounts must sum to the total" };
+
+const splitsAreUnique = (value: ExpenseFields) =>
+	new Set(value.splits.map((s) => s.userId)).size === value.splits.length
+		? undefined
+		: { path: ["splits"], message: "Each participant may only appear once" };
+
+export const createExpenseInputSchema = Schema.Struct(expenseFields).pipe(
+	Schema.filter(splitsSumToTotal),
+	Schema.filter(splitsAreUnique),
+);
+
+export type CreateExpenseInput = typeof createExpenseInputSchema.Type;
+
+export const updateExpenseInputSchema = Schema.Struct({
+	...expenseFields,
+	id: requiredId("Missing expense"),
+}).pipe(Schema.filter(splitsSumToTotal), Schema.filter(splitsAreUnique));
+
+export type UpdateExpenseInput = typeof updateExpenseInputSchema.Type;
+
+export const createSettlementInputSchema = Schema.Struct({
+	groupId: requiredId("Missing group"),
+	fromUserId: requiredId("Select who is paying"),
+	toUserId: requiredId("Select who is being paid"),
+	amountCents: positiveCents,
+}).pipe(
+	Schema.filter((v) =>
+		v.fromUserId !== v.toUserId
+			? undefined
+			: { path: ["toUserId"], message: "From and to must be different users" },
+	),
+);
+
+export type CreateSettlementInput = typeof createSettlementInputSchema.Type;

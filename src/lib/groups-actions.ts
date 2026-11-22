@@ -1,14 +1,14 @@
 "use server";
 
 import { and, eq } from "drizzle-orm";
-import { z } from "zod";
-import { Effect } from "effect";
+import { Effect, Either, Schema } from "effect";
 import { cookies, headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { group, groupMember, user } from "@/lib/schema";
 import { ACTIVE_GROUP_COOKIE, isGroupMember } from "@/lib/groups";
+import { firstIssueMessage } from "@/lib/parse-input";
 
 export type ActionResult<T = undefined> =
 	| { ok: true; data?: T }
@@ -20,9 +20,14 @@ async function requireSession() {
 	return session;
 }
 
-const createGroupSchema = z.object({
-	name: z.string().trim().min(1, "Name is required").max(80),
-	memberUserIds: z.array(z.string()).default([]),
+const createGroupSchema = Schema.Struct({
+	name: Schema.Trim.pipe(
+		Schema.minLength(1, { message: () => "Name is required" }),
+		Schema.maxLength(80),
+	),
+	memberUserIds: Schema.optionalWith(Schema.Array(Schema.String), {
+		default: () => [],
+	}),
 });
 
 export async function createGroupAction(
@@ -35,14 +40,11 @@ export async function createGroupAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = createGroupSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
+	const parsed = Schema.decodeUnknownEither(createGroupSchema)(input);
+	if (Either.isLeft(parsed)) {
+		return { ok: false, error: firstIssueMessage(parsed.left) };
 	}
-	const { name, memberUserIds } = parsed.data;
+	const { name, memberUserIds } = parsed.right;
 
 	const groupId = crypto.randomUUID();
 	const now = new Date();
@@ -85,9 +87,9 @@ export async function createGroupAction(
 	return { ok: true, data: { groupId } };
 }
 
-const memberMutationSchema = z.object({
-	groupId: z.string().min(1),
-	userId: z.string().min(1),
+const memberMutationSchema = Schema.Struct({
+	groupId: Schema.String.pipe(Schema.minLength(1)),
+	userId: Schema.String.pipe(Schema.minLength(1)),
 });
 
 export async function addGroupMemberAction(
@@ -100,11 +102,11 @@ export async function addGroupMemberAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = memberMutationSchema.safeParse(input);
-	if (!parsed.success) {
+	const parsed = Schema.decodeUnknownEither(memberMutationSchema)(input);
+	if (Either.isLeft(parsed)) {
 		return { ok: false, error: "Invalid input" };
 	}
-	const { groupId, userId } = parsed.data;
+	const { groupId, userId } = parsed.right;
 
 	// Authorization: the caller must already be a member of the group.
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
@@ -147,11 +149,11 @@ export async function removeGroupMemberAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = memberMutationSchema.safeParse(input);
-	if (!parsed.success) {
+	const parsed = Schema.decodeUnknownEither(memberMutationSchema)(input);
+	if (Either.isLeft(parsed)) {
 		return { ok: false, error: "Invalid input" };
 	}
-	const { groupId, userId } = parsed.data;
+	const { groupId, userId } = parsed.right;
 
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
@@ -179,7 +181,9 @@ export async function removeGroupMemberAction(
 	return { ok: true };
 }
 
-const setActiveSchema = z.object({ groupId: z.string().min(1) });
+const setActiveSchema = Schema.Struct({
+	groupId: Schema.String.pipe(Schema.minLength(1)),
+});
 
 export async function setActiveGroupAction(
 	input: unknown,
@@ -191,11 +195,11 @@ export async function setActiveGroupAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = setActiveSchema.safeParse(input);
-	if (!parsed.success) {
+	const parsed = Schema.decodeUnknownEither(setActiveSchema)(input);
+	if (Either.isLeft(parsed)) {
 		return { ok: false, error: "Invalid input" };
 	}
-	const { groupId } = parsed.data;
+	const { groupId } = parsed.right;
 
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
