@@ -8,7 +8,7 @@
 
 ## Commands
 - Install/use dependencies with `pnpm`; `pnpm-lock.yaml` is the lockfile.
-- Dev server: `pnpm dev` runs `alchemy dev` (`next dev` in HMR mode with bindings proxied onto `getCloudflareContext()`, backed by local simulators).
+- Dev server: `pnpm dev` runs `alchemy dev` (`next dev` in HMR mode with bindings proxied onto `getCloudflareContext()`, using the preview D1/Flagship lookups).
 - Reliable local verification: `pnpm exec tsc --noEmit` and `pnpm build`.
 - Plan/deploy: `pnpm plan` / `pnpm deploy` (stage `prod`), `pnpm plan:preview` / `pnpm deploy:preview` (stage `preview`). Never deploy without explicit permission; run the matching plan first.
 - Migrations: `pnpm db:generate` writes SQL into `drizzle/`. `drizzle/0000_baseline.sql` reflects the schema that already exists in the deployed databases.

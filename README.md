@@ -31,7 +31,7 @@ Infrastructure is managed by [Alchemy](https://alchemy.run) in `alchemy.run.ts`.
 
 ```sh
 pnpm install
-pnpm dev        # alchemy dev: next dev with local D1/Flagship/Images simulators
+pnpm dev        # alchemy dev: next dev with the preview D1/Flagship bindings
 ```
 
 Type checking and building:
@@ -47,9 +47,8 @@ Schema changes: edit `src/lib/schema.ts`, then generate and commit a migration:
 pnpm db:generate
 ```
 
-Migrations apply to the local dev database automatically. The deployed D1
-databases are bound by lookup and are never migrated by Alchemy; apply schema
-changes to them deliberately (e.g. `wrangler d1 migrations apply`).
+The D1 databases are bound by lookup and are never migrated by Alchemy; apply
+schema changes to them deliberately (e.g. `wrangler d1 migrations apply`).
 
 Deploy to Cloudflare:
 
