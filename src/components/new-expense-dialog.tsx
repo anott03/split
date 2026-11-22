@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import { Controller, useForm, useWatch } from "react-hook-form";
-import { effectTsResolver } from "@hookform/resolvers/effect-ts";
+import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
 import { format } from "date-fns";
 import { CalendarIcon, Pencil, Plus } from "lucide-react";
 import { toast } from "sonner";
@@ -59,32 +59,30 @@ import { cn } from "@/lib/utils";
 // for who is included in the split; the manualSplits map carries the
 // user-entered cent values only when mode === "manual".
 const formSchema = Schema.Struct({
-	description: Schema.Trim.pipe(
-		Schema.minLength(1, { message: () => "Description is required" }),
-		Schema.maxLength(200),
+	description: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Description is required" }),
+		Schema.isMaxLength(200),
 	),
-	amount: Schema.String.pipe(
-		Schema.minLength(1, { message: () => "Amount is required" }),
-		Schema.filter((v) => {
+	amount: Schema.String.check(
+		Schema.isMinLength(1, { message: "Amount is required" }),
+		Schema.makeFilter((v) => {
 			const cents = parseDollarsToCents(v);
 			return (cents !== null && cents > 0) || "Enter a positive dollar amount";
 		}),
 	),
-	transactionDate: Schema.ValidDateFromSelf.annotations({
-		message: () => "Select a valid transaction date",
+	transactionDate: Schema.Date.annotate({
+		message: "Select a valid transaction date",
 	}),
-	paidByUserId: Schema.String.pipe(
-		Schema.minLength(1, { message: () => "Select who paid" }),
+	paidByUserId: Schema.String.check(
+		Schema.isMinLength(1, { message: "Select who paid" }),
 	),
-	participantIds: Schema.mutable(Schema.Array(Schema.String)).pipe(
-		Schema.minItems(1, { message: () => "Select at least one participant" }),
+	participantIds: Schema.mutable(Schema.Array(Schema.String)).check(
+		Schema.isMinLength(1, { message: "Select at least one participant" }),
 	),
-	mode: Schema.Literal("equal", "manual"),
-	manualSplits: Schema.mutable(
-		Schema.Record({ key: Schema.String, value: Schema.String }),
-	),
-}).pipe(
-	Schema.filter((value) => {
+	mode: Schema.Literals(["equal", "manual"]),
+	manualSplits: Schema.Record(Schema.String, Schema.String),
+}).check(
+	Schema.makeFilter((value) => {
 		const totalCents = parseDollarsToCents(value.amount);
 		if (totalCents === null) return undefined;
 
@@ -97,7 +95,7 @@ const formSchema = Schema.Struct({
 			if (cents === null || cents <= 0) {
 				return {
 					path: ["manualSplits", userId],
-					message: "Enter a positive amount",
+					issue: "Enter a positive amount",
 				};
 			}
 			sum += cents;
@@ -105,12 +103,14 @@ const formSchema = Schema.Struct({
 		if (sum !== totalCents) {
 			return {
 				path: ["manualSplits"],
-				message: `Splits sum to ${formatCents(sum)} but total is ${formatCents(totalCents)}`,
+				issue: `Splits sum to ${formatCents(sum)} but total is ${formatCents(totalCents)}`,
 			};
 		}
 		return undefined;
 	}),
 );
+
+const formStandardSchema = Schema.toStandardSchemaV1(formSchema);
 
 type FormValues = typeof formSchema.Type;
 
@@ -244,7 +244,7 @@ function ExpenseDialog({
 	}
 
 	const form = useForm<FormValues>({
-		resolver: effectTsResolver(formSchema),
+		resolver: standardSchemaResolver(formStandardSchema),
 		defaultValues: getDefaultValues(),
 		mode: "onChange",
 	});

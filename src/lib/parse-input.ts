@@ -1,6 +1,8 @@
-import { ParseResult } from "effect";
+import { Schema, SchemaIssue } from "effect";
 
-export function firstIssueMessage(error: ParseResult.ParseError): string {
-	const [issue] = ParseResult.ArrayFormatter.formatErrorSync(error);
+const formatIssues = SchemaIssue.makeFormatterStandardSchemaV1();
+
+export function firstIssueMessage(error: Schema.SchemaError): string {
+	const [issue] = formatIssues(error.issue).issues;
 	return issue?.message ?? "Invalid input";
 }

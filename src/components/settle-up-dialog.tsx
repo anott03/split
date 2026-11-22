@@ -3,7 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Controller, useForm } from "react-hook-form";
-import { effectTsResolver } from "@hookform/resolvers/effect-ts";
+import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
 import { toast } from "sonner";
 import { Schema } from "effect";
 
@@ -31,26 +31,28 @@ import type { UserSummary } from "@/lib/expenses";
 import { parseDollarsToCents } from "@/lib/format";
 
 const formSchema = Schema.Struct({
-	fromUserId: Schema.String.pipe(
-		Schema.minLength(1, { message: () => "Select who is paying" }),
+	fromUserId: Schema.String.check(
+		Schema.isMinLength(1, { message: "Select who is paying" }),
 	),
-	toUserId: Schema.String.pipe(
-		Schema.minLength(1, { message: () => "Select who is being paid" }),
+	toUserId: Schema.String.check(
+		Schema.isMinLength(1, { message: "Select who is being paid" }),
 	),
-	amount: Schema.String.pipe(
-		Schema.minLength(1, { message: () => "Amount is required" }),
-		Schema.filter((v) => {
+	amount: Schema.String.check(
+		Schema.isMinLength(1, { message: "Amount is required" }),
+		Schema.makeFilter((v) => {
 			const cents = parseDollarsToCents(v);
 			return (cents !== null && cents > 0) || "Enter a positive dollar amount";
 		}),
 	),
-}).pipe(
-	Schema.filter((v) =>
+}).check(
+	Schema.makeFilter((v) =>
 		v.fromUserId !== v.toUserId
 			? undefined
-			: { path: ["toUserId"], message: "From and to must be different users" },
+			: { path: ["toUserId"], issue: "From and to must be different users" },
 	),
 );
+
+const formStandardSchema = Schema.toStandardSchemaV1(formSchema);
 
 type FormValues = typeof formSchema.Type;
 
@@ -84,7 +86,7 @@ export function SettleUpDialog({
 		reset,
 		formState: { errors, isSubmitting },
 	} = useForm<FormValues>({
-		resolver: effectTsResolver(formSchema),
+		resolver: standardSchemaResolver(formStandardSchema),
 		defaultValues: {
 			fromUserId: prefill?.fromUserId ?? "",
 			toUserId: prefill?.toUserId ?? "",

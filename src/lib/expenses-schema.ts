@@ -1,49 +1,51 @@
 import { Schema } from "effect";
 
 const requiredId = (message: string) =>
-	Schema.String.pipe(Schema.minLength(1, { message: () => message }));
+	Schema.String.check(Schema.isMinLength(1, { message }));
 
-const positiveCents = Schema.Number.pipe(
-	Schema.int({ message: () => "Amount must be a whole number of cents" }),
-	Schema.positive({ message: () => "Amount must be greater than zero" }),
+const positiveCents = Schema.Number.check(
+	Schema.isInt({ message: "Amount must be a whole number of cents" }),
+	Schema.isGreaterThan(0, { message: "Amount must be greater than zero" }),
 );
 
 export const splitInputSchema = Schema.Struct({
-	userId: Schema.String.pipe(Schema.minLength(1)),
-	amountCents: Schema.Number.pipe(Schema.int(), Schema.positive()),
+	userId: Schema.String.check(Schema.isMinLength(1)),
+	amountCents: Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)),
 });
 
 const expenseFields = {
 	groupId: requiredId("Missing group"),
-	description: Schema.Trim.pipe(
-		Schema.minLength(1, { message: () => "Description is required" }),
-		Schema.maxLength(200),
+	description: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Description is required" }),
+		Schema.isMaxLength(200),
 	),
 	amountCents: positiveCents,
-	transactionDate: Schema.Date.annotations({
-		message: () => "Select a valid transaction date",
+	transactionDate: Schema.DateFromString.annotate({
+		message: "Select a valid transaction date",
 	}),
 	paidByUserId: requiredId("Select who paid"),
-	splits: Schema.Array(splitInputSchema).pipe(
-		Schema.minItems(1, { message: () => "Add at least one participant" }),
+	splits: Schema.Array(splitInputSchema).check(
+		Schema.isMinLength(1, { message: "Add at least one participant" }),
 	),
 };
 
 type ExpenseFields = Schema.Struct.Type<typeof expenseFields>;
 
-const splitsSumToTotal = (value: ExpenseFields) =>
+const splitsSumToTotal = Schema.makeFilter<ExpenseFields>((value) =>
 	value.splits.reduce((sum, s) => sum + s.amountCents, 0) === value.amountCents
 		? undefined
-		: { path: ["splits"], message: "Split amounts must sum to the total" };
+		: { path: ["splits"], issue: "Split amounts must sum to the total" },
+);
 
-const splitsAreUnique = (value: ExpenseFields) =>
+const splitsAreUnique = Schema.makeFilter<ExpenseFields>((value) =>
 	new Set(value.splits.map((s) => s.userId)).size === value.splits.length
 		? undefined
-		: { path: ["splits"], message: "Each participant may only appear once" };
+		: { path: ["splits"], issue: "Each participant may only appear once" },
+);
 
-export const createExpenseInputSchema = Schema.Struct(expenseFields).pipe(
-	Schema.filter(splitsSumToTotal),
-	Schema.filter(splitsAreUnique),
+export const createExpenseInputSchema = Schema.Struct(expenseFields).check(
+	splitsSumToTotal,
+	splitsAreUnique,
 );
 
 export type CreateExpenseInput = typeof createExpenseInputSchema.Type;
@@ -51,7 +53,7 @@ export type CreateExpenseInput = typeof createExpenseInputSchema.Type;
 export const updateExpenseInputSchema = Schema.Struct({
 	...expenseFields,
 	id: requiredId("Missing expense"),
-}).pipe(Schema.filter(splitsSumToTotal), Schema.filter(splitsAreUnique));
+}).check(splitsSumToTotal, splitsAreUnique);
 
 export type UpdateExpenseInput = typeof updateExpenseInputSchema.Type;
 
@@ -60,11 +62,11 @@ export const createSettlementInputSchema = Schema.Struct({
 	fromUserId: requiredId("Select who is paying"),
 	toUserId: requiredId("Select who is being paid"),
 	amountCents: positiveCents,
-}).pipe(
-	Schema.filter((v) =>
+}).check(
+	Schema.makeFilter((v) =>
 		v.fromUserId !== v.toUserId
 			? undefined
-			: { path: ["toUserId"], message: "From and to must be different users" },
+			: { path: ["toUserId"], issue: "From and to must be different users" },
 	),
 );
 

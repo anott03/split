@@ -1,7 +1,7 @@
 "use server";
 
 import { and, eq } from "drizzle-orm";
-import { Effect, Either, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
 import { cookies, headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { auth } from "@/lib/auth";
@@ -21,13 +21,13 @@ async function requireSession() {
 }
 
 const createGroupSchema = Schema.Struct({
-	name: Schema.Trim.pipe(
-		Schema.minLength(1, { message: () => "Name is required" }),
-		Schema.maxLength(80),
+	name: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Name is required" }),
+		Schema.isMaxLength(80),
 	),
-	memberUserIds: Schema.optionalWith(Schema.Array(Schema.String), {
-		default: () => [],
-	}),
+	memberUserIds: Schema.Array(Schema.String).pipe(
+		Schema.withDecodingDefault(Effect.succeed([])),
+	),
 });
 
 export async function createGroupAction(
@@ -40,11 +40,11 @@ export async function createGroupAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = Schema.decodeUnknownEither(createGroupSchema)(input);
-	if (Either.isLeft(parsed)) {
-		return { ok: false, error: firstIssueMessage(parsed.left) };
+	const parsed = Schema.decodeUnknownResult(createGroupSchema)(input);
+	if (Result.isFailure(parsed)) {
+		return { ok: false, error: firstIssueMessage(parsed.failure) };
 	}
-	const { name, memberUserIds } = parsed.right;
+	const { name, memberUserIds } = parsed.success;
 
 	const groupId = crypto.randomUUID();
 	const now = new Date();
@@ -88,8 +88,8 @@ export async function createGroupAction(
 }
 
 const memberMutationSchema = Schema.Struct({
-	groupId: Schema.String.pipe(Schema.minLength(1)),
-	userId: Schema.String.pipe(Schema.minLength(1)),
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	userId: Schema.String.check(Schema.isMinLength(1)),
 });
 
 export async function addGroupMemberAction(
@@ -102,11 +102,11 @@ export async function addGroupMemberAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = Schema.decodeUnknownEither(memberMutationSchema)(input);
-	if (Either.isLeft(parsed)) {
+	const parsed = Schema.decodeUnknownResult(memberMutationSchema)(input);
+	if (Result.isFailure(parsed)) {
 		return { ok: false, error: "Invalid input" };
 	}
-	const { groupId, userId } = parsed.right;
+	const { groupId, userId } = parsed.success;
 
 	// Authorization: the caller must already be a member of the group.
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
@@ -149,11 +149,11 @@ export async function removeGroupMemberAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = Schema.decodeUnknownEither(memberMutationSchema)(input);
-	if (Either.isLeft(parsed)) {
+	const parsed = Schema.decodeUnknownResult(memberMutationSchema)(input);
+	if (Result.isFailure(parsed)) {
 		return { ok: false, error: "Invalid input" };
 	}
-	const { groupId, userId } = parsed.right;
+	const { groupId, userId } = parsed.success;
 
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
@@ -182,7 +182,7 @@ export async function removeGroupMemberAction(
 }
 
 const setActiveSchema = Schema.Struct({
-	groupId: Schema.String.pipe(Schema.minLength(1)),
+	groupId: Schema.String.check(Schema.isMinLength(1)),
 });
 
 export async function setActiveGroupAction(
@@ -195,11 +195,11 @@ export async function setActiveGroupAction(
 		return { ok: false, error: "Not authenticated" };
 	}
 
-	const parsed = Schema.decodeUnknownEither(setActiveSchema)(input);
-	if (Either.isLeft(parsed)) {
+	const parsed = Schema.decodeUnknownResult(setActiveSchema)(input);
+	if (Result.isFailure(parsed)) {
 		return { ok: false, error: "Invalid input" };
 	}
-	const { groupId } = parsed.right;
+	const { groupId } = parsed.success;
 
 	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
 		return { ok: false, error: "You are not a member of this group" };
