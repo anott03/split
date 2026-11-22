@@ -8,6 +8,13 @@
       "when": 1795309771297,
       "tag": "0000_baseline",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795379041908,
+      "tag": "0001_drop_better_auth_tables",
+      "breakpoints": true
     }
   ]
 }
