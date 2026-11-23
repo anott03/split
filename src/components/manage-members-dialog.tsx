@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Settings, UserMinus, UserPlus } from "lucide-react";
 import { toast } from "sonner";
+import { runAction } from "@/lib/run-action";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -50,10 +51,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 	async function handleAdd() {
 		if (!selectedToAdd) return;
 		setPendingId(selectedToAdd);
-		const result = await addGroupMemberAction({
-			groupId: group.id,
-			userId: selectedToAdd,
-		});
+		const result = await runAction(() =>
+			addGroupMemberAction({
+				groupId: group.id,
+				userId: selectedToAdd,
+			}),
+		);
 		setPendingId(null);
 		if (!result.ok) {
 			toast.error(result.error);
@@ -66,10 +69,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 
 	async function handleRemove(userId: string) {
 		setPendingId(userId);
-		const result = await removeGroupMemberAction({
-			groupId: group.id,
-			userId,
-		});
+		const result = await runAction(() =>
+			removeGroupMemberAction({
+				groupId: group.id,
+				userId,
+			}),
+		);
 		setPendingId(null);
 		if (!result.ok) {
 			toast.error(result.error);

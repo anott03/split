@@ -27,6 +27,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { createSettlementAction } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import type { UserSummary } from "@/lib/expenses";
 import { parseDollarsToCents } from "@/lib/format";
 
@@ -113,12 +114,14 @@ export function SettleUpDialog({
 			return;
 		}
 
-		const result = await createSettlementAction({
-			groupId,
-			fromUserId: values.fromUserId,
-			toUserId: values.toUserId,
-			amountCents,
-		});
+		const result = await runAction(() =>
+			createSettlementAction({
+				groupId,
+				fromUserId: values.fromUserId,
+				toUserId: values.toUserId,
+				amountCents,
+			}),
+		);
 
 		if (!result.ok) {
 			toast.error(result.error);

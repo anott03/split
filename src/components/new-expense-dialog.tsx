@@ -47,6 +47,7 @@ import {
 	createExpenseAction,
 	updateExpenseAction,
 } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import type { ExpenseRow, UserSummary } from "@/lib/expenses";
 import {
 	distributeEqually,
@@ -346,9 +347,11 @@ function ExpenseDialog({
 			paidByUserId: values.paidByUserId,
 			splits,
 		};
-		const result = isEditing
-			? await updateExpenseAction({ id: expense.id, ...payload })
-			: await createExpenseAction(payload);
+		const result = await runAction(() =>
+			isEditing
+				? updateExpenseAction({ id: expense.id, ...payload })
+				: createExpenseAction(payload),
+		);
 
 		if (!result.ok) {
 			toast.error(result.error);

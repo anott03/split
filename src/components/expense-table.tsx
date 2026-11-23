@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/table";
 import type { ExpenseRow, UserSummary } from "@/lib/expenses";
 import { deleteExpenseAction } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import { formatCents, formatRelativeDate } from "@/lib/format";
 
 type Props = {
@@ -61,7 +62,7 @@ export function ExpenseTable({
 
 	async function handleDelete(id: string) {
 		setPendingDeleteId(id);
-		const result = await deleteExpenseAction(id);
+		const result = await runAction(() => deleteExpenseAction(id));
 		setPendingDeleteId(null);
 		if (!result.ok) {
 			toast.error(result.error);

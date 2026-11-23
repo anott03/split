@@ -22,7 +22,8 @@
 - Stages: `prod` manages the `split` Worker and `split.twdl.us` domain; `preview` deploys a Worker Preview of `split`; `access` owns the Cloudflare Access application; `dev_*` (from `alchemy dev`) is local only. Other stage names throw.
 - Deployed D1 databases and Flagship apps are bound with `.lookup(...)`: Alchemy never creates, migrates, updates, or deletes them. Do not convert them into managed resources; they hold production data.
 - State lives in the Cloudflare state store (`Cloudflare.state()`); the first `plan`/`deploy` bootstraps an `alchemy-state-store` Worker in the account.
-- The `split` Worker (prod and preview URLs) is gated by the `split` Access application, deployed by the `access` stage via `worker`/`preview_worker` destinations: "everyone" policy, one-time PIN IdP only (looked up, not managed). The app stages look the application up by name to bind `ACCESS_AUD`, so deploy `access` first.
+- The `split` Worker (prod and preview URLs) is gated by the `split` Access application, deployed by the `access` stage via `worker`/`preview_worker` destinations: "everyone" policy, one-time PIN IdP only (looked up, not managed). The app stages look the application up by name to bind `ACCESS_AUD`, so deploy `access` first. The `access` stage also owns `split-public-assets`, a path-scoped bypass app for the PWA files (`PUBLIC_ASSET_PATHS` in `alchemy.run.ts`) on `split.twdl.us`; keep that list limited to static files with no user data.
+- Client components must call server actions through `runAction()` (`src/lib/run-action.ts`), which reloads the page into the Access login when the session has expired.
 - The D1 binding is named `DB`; `src/lib/db.ts` lazily proxies Drizzle because bindings are only available in request scope on Workers.
 - `cloudflare-env.d.ts` extends `CloudflareEnv` with `WebsiteEnv` inferred from `alchemy.run.ts`; add bindings there, not by hand. Runtime types come from `@cloudflare/workers-types`.
 

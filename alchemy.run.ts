@@ -58,6 +58,24 @@ const AccessApplication = Effect.gen(function* () {
 	});
 });
 
+const PUBLIC_ASSET_PATHS = [
+	"manifest.webmanifest",
+	"sw.js",
+	"favicon.svg",
+	"apple-touch-icon.png",
+	"icons/*",
+];
+
+const PublicAssetsApplication = Cloudflare.Access.Application("PublicAssets", {
+	type: "self_hosted",
+	name: `${WORKER_NAME}-public-assets`,
+	destinations: PUBLIC_ASSET_PATHS.map((path) => ({
+		type: "public" as const,
+		uri: `${DOMAIN}/${path}`,
+	})),
+	policies: [{ decision: "bypass", include: ["everyone"] }],
+});
+
 export const Website = Cloudflare.Website.Nextjs(
 	"Website",
 	Stack.useSync(({ stage }) => {
@@ -104,6 +122,7 @@ export default Alchemy.Stack(
 		const { stage } = yield* Stack;
 		if (stage === "access") {
 			const app = yield* AccessApplication;
+			yield* PublicAssetsApplication;
 			return { url: app.domain };
 		}
 		const site = yield* Website;

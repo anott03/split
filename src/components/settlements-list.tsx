@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { deleteSettlementAction } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import type { SettlementRow } from "@/lib/expenses";
 import { formatCents, formatRelativeDate } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -24,7 +25,7 @@ export function SettlementsList({ settlements }: Props) {
 
 	async function handleDelete(id: string) {
 		setPendingDeleteId(id);
-		const result = await deleteSettlementAction(id);
+		const result = await runAction(() => deleteSettlementAction(id));
 		setPendingDeleteId(null);
 		if (!result.ok) {
 			toast.error(result.error);
