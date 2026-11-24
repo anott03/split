@@ -4,7 +4,7 @@ import type {
 	SettlementRow,
 	UserSummary,
 } from "@/lib/expenses";
-import type { GroupSummary } from "@/lib/groups";
+import type { GroupMember, GroupSummary } from "@/lib/groups";
 import { BalancesPanel } from "@/components/balances-panel";
 import { CreateGroupDialog } from "@/components/create-group-dialog";
 import { ExpenseList } from "@/components/expense-list";
@@ -19,7 +19,7 @@ type Props = {
 	allUsers: UserSummary[];
 	groups: GroupSummary[];
 	activeGroup: GroupSummary;
-	groupMembers: UserSummary[];
+	groupMembers: GroupMember[];
 	expenses: ExpenseRow[];
 	balances: Balance[];
 	settlements: SettlementRow[];

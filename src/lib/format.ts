@@ -43,6 +43,30 @@ export function distributeEqually(totalCents: number, n: number): number[] {
 }
 
 /**
+ * Distribute `totalCents` across participants in proportion to `weights`,
+ * using the largest-remainder method so the result sums to `totalCents`.
+ */
+export function distributeProportionally(
+	totalCents: number,
+	weights: number[],
+): number[] {
+	const weightSum = weights.reduce((a, b) => a + b, 0);
+	if (weightSum <= 0) return distributeEqually(totalCents, weights.length);
+	const exact = weights.map((w) => (totalCents * w) / weightSum);
+	const result = exact.map(Math.floor);
+	let remainder = totalCents - result.reduce((a, b) => a + b, 0);
+	const order = exact
+		.map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+		.sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+	for (const { index } of order) {
+		if (remainder <= 0) break;
+		result[index] += 1;
+		remainder -= 1;
+	}
+	return result;
+}
+
+/**
  * Format a Date relative to now ("just now", "5m ago", "2h ago", "yesterday",
  * or an absolute "MMM D" for older items).
  */

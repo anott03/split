@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { db } from "@/lib/db";
 import { group, groupMember, user } from "@/lib/schema";
@@ -10,6 +10,13 @@ export type GroupSummary = {
 	id: string;
 	name: string;
 	createdByUserId: string;
+};
+
+export type GroupMember = {
+	id: string;
+	name: string;
+	email: string;
+	isPlaceholder: boolean;
 };
 
 export class ListAllUsersError extends Data.TaggedError("ListAllUsersError")<{
@@ -78,11 +85,12 @@ export function isGroupMember(userId: string, groupId: string) {
  */
 export function listGroupMembers(groupId: string) {
     return Effect.tryPromise({
-        try: () => db
+        try: (): Promise<GroupMember[]> => db
             .select({
                 id: user.id,
                 name: user.name,
                 email: user.email,
+                isPlaceholder: isNotNull(user.placeholderGroupId).mapWith(Boolean),
             })
             .from(groupMember)
             .innerJoin(user, eq(user.id, groupMember.userId))
@@ -100,6 +108,7 @@ export function listAllUsers() {
         try: () => db
             .select({ id: user.id, name: user.name, email: user.email })
             .from(user)
+            .where(isNull(user.placeholderGroupId))
             .orderBy(asc(user.name)),
         catch: (cause) => new ListAllUsersError({ cause }),
     });

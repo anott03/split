@@ -1,0 +1,1 @@
+ALTER TABLE `user` ADD `placeholder_group_id` text REFERENCES app_group(id) ON DELETE cascade;

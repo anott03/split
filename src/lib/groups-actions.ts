@@ -1,12 +1,12 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { Effect, Result, Schema } from "effect";
 import { cookies } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { requireCurrentUser } from "@/lib/current-user";
 import { db } from "@/lib/db";
-import { group, groupMember, user } from "@/lib/schema";
+import { expense, expenseSplit, group, groupMember, user } from "@/lib/schema";
 import { ACTIVE_GROUP_COOKIE, isGroupMember } from "@/lib/groups";
 import { firstIssueMessage } from "@/lib/parse-input";
 
@@ -48,6 +48,16 @@ export async function createGroupAction(
 	const membershipUserIds = Array.from(
 		new Set([currentUser.id, ...memberUserIds]),
 	);
+
+	const realUsers = await db
+		.select({ id: user.id })
+		.from(user)
+		.where(
+			and(inArray(user.id, membershipUserIds), isNull(user.placeholderGroupId)),
+		);
+	if (realUsers.length !== membershipUserIds.length) {
+		return { ok: false, error: "One or more selected users do not exist" };
+	}
 
 	await db.batch([
 		db.insert(group).values({
@@ -107,11 +117,10 @@ export async function addGroupMemberAction(
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
-	// Confirm the target user actually exists.
 	const targetExists = await db
 		.select({ id: user.id })
 		.from(user)
-		.where(eq(user.id, userId))
+		.where(and(eq(user.id, userId), isNull(user.placeholderGroupId)))
 		.limit(1);
 	if (targetExists.length === 0) {
 		return { ok: false, error: "User does not exist" };
@@ -153,12 +162,45 @@ export async function removeGroupMemberAction(
 		return { ok: false, error: "You are not a member of this group" };
 	}
 
-	// Don't let the last member leave — that would orphan the group's expenses.
-	const memberCountRows = await db
+	const [target] = await db
+		.select({ placeholderGroupId: user.placeholderGroupId })
+		.from(user)
+		.where(eq(user.id, userId))
+		.limit(1);
+	if (!target) {
+		return { ok: false, error: "User does not exist" };
+	}
+
+	if (target.placeholderGroupId !== null) {
+		if (target.placeholderGroupId !== groupId) {
+			return { ok: false, error: "User is not a member of this group" };
+		}
+		const references = await db
+			.select({ id: expense.id })
+			.from(expense)
+			.leftJoin(expenseSplit, eq(expenseSplit.expenseId, expense.id))
+			.where(
+				or(eq(expense.paidByUserId, userId), eq(expenseSplit.userId, userId)),
+			)
+			.limit(1);
+		if (references.length > 0) {
+			return {
+				ok: false,
+				error:
+					"This person is part of existing transactions. Assign them to a user instead.",
+			};
+		}
+		await db.delete(user).where(eq(user.id, userId));
+		revalidatePath("/");
+		return { ok: true };
+	}
+
+	const realMemberRows = await db
 		.select({ id: groupMember.id })
 		.from(groupMember)
-		.where(eq(groupMember.groupId, groupId));
-	if (memberCountRows.length <= 1) {
+		.innerJoin(user, eq(user.id, groupMember.userId))
+		.where(and(eq(groupMember.groupId, groupId), isNull(user.placeholderGroupId)));
+	if (realMemberRows.length <= 1) {
 		return {
 			ok: false,
 			error: "Cannot remove the last member of a group",
@@ -170,6 +212,153 @@ export async function removeGroupMemberAction(
 		.where(
 			and(eq(groupMember.groupId, groupId), eq(groupMember.userId, userId)),
 		);
+
+	revalidatePath("/");
+	return { ok: true };
+}
+
+const addPlaceholderMemberSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	name: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Name is required" }),
+		Schema.isMaxLength(80),
+	),
+});
+
+export async function addPlaceholderMemberAction(
+	input: unknown,
+): Promise<ActionResult> {
+	let currentUser;
+	try {
+		currentUser = await requireCurrentUser();
+	} catch {
+		return { ok: false, error: "Not authenticated" };
+	}
+
+	const parsed = Schema.decodeUnknownResult(addPlaceholderMemberSchema)(input);
+	if (Result.isFailure(parsed)) {
+		return { ok: false, error: firstIssueMessage(parsed.failure) };
+	}
+	const { groupId, name } = parsed.success;
+
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
+		return { ok: false, error: "You are not a member of this group" };
+	}
+
+	const userId = crypto.randomUUID();
+	const now = new Date();
+
+	await db.batch([
+		db.insert(user).values({
+			id: userId,
+			name,
+			email: `placeholder+${userId}@split.invalid`,
+			placeholderGroupId: groupId,
+			createdAt: now,
+			updatedAt: now,
+		}),
+		db.insert(groupMember).values({
+			id: crypto.randomUUID(),
+			groupId,
+			userId,
+			joinedAt: now,
+		}),
+	]);
+
+	revalidatePath("/");
+	return { ok: true };
+}
+
+const assignPlaceholderSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	placeholderUserId: Schema.String.check(Schema.isMinLength(1)),
+	userId: Schema.String.check(Schema.isMinLength(1)),
+});
+
+export async function assignPlaceholderAction(
+	input: unknown,
+): Promise<ActionResult> {
+	let currentUser;
+	try {
+		currentUser = await requireCurrentUser();
+	} catch {
+		return { ok: false, error: "Not authenticated" };
+	}
+
+	const parsed = Schema.decodeUnknownResult(assignPlaceholderSchema)(input);
+	if (Result.isFailure(parsed)) {
+		return { ok: false, error: "Invalid input" };
+	}
+	const { groupId, placeholderUserId, userId } = parsed.success;
+
+	if (!(await Effect.runPromise(isGroupMember(currentUser.id, groupId)))) {
+		return { ok: false, error: "You are not a member of this group" };
+	}
+
+	const placeholder = await db
+		.select({ id: user.id })
+		.from(user)
+		.where(
+			and(eq(user.id, placeholderUserId), eq(user.placeholderGroupId, groupId)),
+		)
+		.limit(1);
+	if (placeholder.length === 0) {
+		return { ok: false, error: "Placeholder not found in this group" };
+	}
+
+	const target = await db
+		.select({ id: user.id })
+		.from(user)
+		.where(and(eq(user.id, userId), isNull(user.placeholderGroupId)))
+		.limit(1);
+	if (target.length === 0) {
+		return { ok: false, error: "User does not exist" };
+	}
+
+	await db.batch([
+		db.insert(groupMember)
+			.values({
+				id: crypto.randomUUID(),
+				groupId,
+				userId,
+				joinedAt: new Date(),
+			})
+			.onConflictDoNothing(),
+		db.run(sql`
+			UPDATE expense_split
+			SET amount_cents = amount_cents + (
+				SELECT p.amount_cents FROM expense_split p
+				WHERE p.expense_id = expense_split.expense_id
+					AND p.user_id = ${placeholderUserId}
+			)
+			WHERE user_id = ${userId}
+				AND expense_id IN (
+					SELECT expense_id FROM expense_split WHERE user_id = ${placeholderUserId}
+				)
+		`),
+		db.run(sql`
+			DELETE FROM expense_split
+			WHERE user_id = ${placeholderUserId}
+				AND expense_id IN (
+					SELECT expense_id FROM expense_split WHERE user_id = ${userId}
+				)
+		`),
+		db.update(expenseSplit)
+			.set({ userId })
+			.where(eq(expenseSplit.userId, placeholderUserId)),
+		db.update(expense)
+			.set({ paidByUserId: userId })
+			.where(eq(expense.paidByUserId, placeholderUserId)),
+		db.run(sql`
+			DELETE FROM expense
+			WHERE kind = 'settlement'
+				AND paid_by_user_id = ${userId}
+				AND id IN (
+					SELECT expense_id FROM expense_split WHERE user_id = ${userId}
+				)
+		`),
+		db.delete(user).where(eq(user.id, placeholderUserId)),
+	]);
 
 	revalidatePath("/");
 	return { ok: true };
