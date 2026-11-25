@@ -14,6 +14,7 @@ import {
 import { Dashboard } from "@/components/dashboard";
 import { NoGroupEmptyState } from "@/components/no-group-empty-state";
 import { AccessDenied } from "@/components/access-denied";
+import { EmailClaim } from "@/components/email-claim";
 import { Effect } from "effect";
 
 export default async function Home() {
@@ -24,8 +25,27 @@ export default async function Home() {
 	if (result.status === "sign-up-disabled") {
 		return <AccessDenied reason="sign-up-disabled" email={result.email} />;
 	}
+	if (result.status === "pending-email-claim") {
+		return (
+			<EmailClaim
+				email={result.email}
+				ownerName={result.owner.name}
+				ownerEmail={result.owner.email}
+			/>
+		);
+	}
 
-	const currentUser: UserSummary = result.user;
+	const currentUser: UserSummary = {
+		id: result.user.id,
+		name: result.user.name,
+		email: result.user.email,
+	};
+	const account = {
+		name: result.user.name,
+		email: result.user.email,
+		pendingEmail: result.user.pendingEmail,
+		defaultOpen: result.isNew,
+	};
 
 	const { activeGroup, groups, allUsers } = await Effect.runPromise(
         Effect.gen(function* () {
@@ -40,7 +60,11 @@ export default async function Home() {
 
 	if (!activeGroup) {
 		return (
-			<NoGroupEmptyState currentUser={currentUser} allUsers={allUsers} />
+			<NoGroupEmptyState
+				currentUser={currentUser}
+				allUsers={allUsers}
+				account={account}
+			/>
 		);
 	}
 
@@ -56,6 +80,7 @@ export default async function Home() {
 	return (
 		<Dashboard
 			currentUser={currentUser}
+			account={account}
 			allUsers={allUsers}
 			groups={groups}
 			activeGroup={activeGroup}

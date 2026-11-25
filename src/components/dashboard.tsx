@@ -5,6 +5,10 @@ import type {
 	UserSummary,
 } from "@/lib/expenses";
 import type { GroupMember, GroupSummary } from "@/lib/groups";
+import {
+	AccountSettingsDialog,
+	type AccountSettings,
+} from "@/components/account-settings-dialog";
 import { BalancesPanel } from "@/components/balances-panel";
 import { CreateGroupDialog } from "@/components/create-group-dialog";
 import { ExpenseList } from "@/components/expense-list";
@@ -16,6 +20,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 
 type Props = {
 	currentUser: UserSummary;
+	account: AccountSettings;
 	allUsers: UserSummary[];
 	groups: GroupSummary[];
 	activeGroup: GroupSummary;
@@ -27,6 +32,7 @@ type Props = {
 
 export function Dashboard({
 	currentUser,
+	account,
 	allUsers,
 	groups,
 	activeGroup,
@@ -47,6 +53,7 @@ export function Dashboard({
 						<span className="text-xs text-stone-700 dark:text-stone-300">
 							signed in as <strong>{currentUser.name}</strong>
 						</span>
+						<AccountSettingsDialog {...account} />
 						<SignOutButton />
 					</div>
 				</header>

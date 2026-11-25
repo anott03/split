@@ -1,6 +1,6 @@
 import { cache } from "react";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
-import { sql } from "drizzle-orm";
+import { and, gt, isNull, sql } from "drizzle-orm";
 import { Option, Schema } from "effect";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { headers } from "next/headers";
@@ -12,12 +12,22 @@ export type CurrentUser = {
 	id: string;
 	name: string;
 	email: string;
+	pendingEmail: string | null;
+};
+
+export type PendingEmailOwner = {
+	id: string;
+	name: string;
+	email: string;
 };
 
 export type CurrentUserResult =
-	| { status: "authenticated"; user: CurrentUser }
+	| { status: "authenticated"; user: CurrentUser; isNew: boolean }
 	| { status: "unauthenticated" }
-	| { status: "sign-up-disabled"; email: string };
+	| { status: "sign-up-disabled"; email: string }
+	| { status: "pending-email-claim"; email: string; owner: PendingEmailOwner };
+
+export const PENDING_EMAIL_TTL_MS = 60 * 60 * 1000;
 
 const accessClaims = Schema.Struct({ email: Schema.String });
 const decodeAccessClaims = Schema.decodeUnknownOption(accessClaims);
@@ -57,12 +67,51 @@ async function resolveAccessEmail(): Promise<string | undefined> {
 	}
 }
 
+export async function resolveSignedInEmail(): Promise<string | undefined> {
+	const rawEmail = await resolveAccessEmail();
+	return rawEmail?.trim().toLowerCase();
+}
+
 async function findUserByEmail(email: string): Promise<CurrentUser | undefined> {
 	const [row] = await db
-		.select({ id: user.id, name: user.name, email: user.email })
+		.select({
+			id: user.id,
+			name: user.name,
+			email: user.email,
+			pendingEmail: user.pendingEmail,
+			pendingEmailExpiresAt: user.pendingEmailExpiresAt,
+		})
 		.from(user)
 		.where(sql`lower(${user.email}) = ${email}`)
 		.orderBy(user.createdAt)
+		.limit(1);
+	if (!row) return undefined;
+
+	const pendingIsActive =
+		row.pendingEmailExpiresAt !== null &&
+		row.pendingEmailExpiresAt.getTime() > Date.now();
+	return {
+		id: row.id,
+		name: row.name,
+		email: row.email,
+		pendingEmail: pendingIsActive ? row.pendingEmail : null,
+	};
+}
+
+export async function findPendingEmailOwner(
+	email: string,
+): Promise<PendingEmailOwner | undefined> {
+	const [row] = await db
+		.select({ id: user.id, name: user.name, email: user.email })
+		.from(user)
+		.where(
+			and(
+				sql`lower(${user.pendingEmail}) = ${email}`,
+				gt(user.pendingEmailExpiresAt, new Date()),
+				isNull(user.placeholderGroupId),
+			),
+		)
+		.orderBy(user.pendingEmailExpiresAt)
 		.limit(1);
 	return row;
 }
@@ -96,19 +145,20 @@ async function createUser(email: string): Promise<CurrentUser> {
 }
 
 export const getCurrentUser = cache(async (): Promise<CurrentUserResult> => {
-	const rawEmail = await resolveAccessEmail();
-	if (!rawEmail) return { status: "unauthenticated" };
-
-	const email = rawEmail.trim().toLowerCase();
+	const email = await resolveSignedInEmail();
+	if (!email) return { status: "unauthenticated" };
 
 	const existing = await findUserByEmail(email);
-	if (existing) return { status: "authenticated", user: existing };
+	if (existing) return { status: "authenticated", user: existing, isNew: false };
+
+	const owner = await findPendingEmailOwner(email);
+	if (owner) return { status: "pending-email-claim", email, owner };
 
 	if (!(await isSignUpEnabled(email))) {
 		return { status: "sign-up-disabled", email };
 	}
 
-	return { status: "authenticated", user: await createUser(email) };
+	return { status: "authenticated", user: await createUser(email), isNew: true };
 });
 
 export async function requireCurrentUser(): Promise<CurrentUser> {

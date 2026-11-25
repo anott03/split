@@ -11,6 +11,10 @@ export const user = sqliteTable("user", {
 	id: text("id").primaryKey(),
 	name: text("name").notNull(),
 	email: text("email").notNull().unique(),
+	pendingEmail: text("pending_email"),
+	pendingEmailExpiresAt: integer("pending_email_expires_at", {
+		mode: "timestamp",
+	}),
 	emailVerified: integer("email_verified", { mode: "boolean" })
 		.$defaultFn(() => false)
 		.notNull(),

@@ -32,6 +32,8 @@
 - Users are matched to existing `user` rows by lowercased email, so pre-Access accounts keep their ids. Unknown emails create a `user` + `user_data` row only when the `sign-up-enabled` Flagship flag allows it.
 - In local dev there is no Access edge; set `SPLIT_DEV_EMAIL` in `.env.local` to act as that user (only honored when `NODE_ENV=development`).
 - Sign out is a link to `/cdn-cgi/access/logout`.
+- The account dialog (`src/components/account-settings-dialog.tsx`, actions in `src/lib/account-actions.ts`) edits the user's name and starts email changes. It opens automatically for newly created users, whose default name is the email's local part.
+- Email changes are verified through Access: `requestEmailChangeAction` stores `pending_email` with a 1-hour `pending_email_expires_at`. When someone signs in with an email that has no `user` row but matches an unexpired pending email, `getCurrentUser()` returns `pending-email-claim` and `src/components/email-claim.tsx` asks them to confirm before the account's `email` is switched. The signed-in email is never auto-applied without that confirmation.
 
 ## App Conventions
 - Group selection is stored in the `split.active_group` HTTP-only cookie; use helpers in `src/lib/groups.ts` instead of duplicating cookie logic.
