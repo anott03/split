@@ -6,19 +6,61 @@
 - Main app flow: `src/app/page.tsx` validates the Better Auth session, loads the active group/expenses/balances, and renders `src/components/dashboard.tsx`.
 - Server mutations live in `src/lib/*-actions.ts` and must validate session plus group membership before touching D1.
 
-## Commands
-- Install/use dependencies with `pnpm`; `pnpm-lock.yaml` is the lockfile.
-- Dev server: `pnpm dev`. `next.config.ts` calls `initOpenNextCloudflareForDev()` so `getCloudflareContext()` works during `next dev`.
-- Reliable local verification: `pnpm exec tsc --noEmit` and `pnpm build`.
-- Cloudflare worker build: `pnpm worker:build` writes `.open-next/worker.js` and assets.
-- Cloudflare preview/deploy flow: `pnpm preview`, `pnpm upload`, or `pnpm deploy`; each runs an OpenNext build first.
-- D1 schema push: `pnpm db:push`; it uses `drizzle.config.ts` and requires `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_DATABASE_ID`, and `CLOUDFLARE_D1_TOKEN` in the environment.
-- Regenerate Cloudflare binding types after changing `wrangler.jsonc`: `pnpm cf-typegen`.
+## Local development
+
+Use Node.js 24 LTS and pnpm 10. Install locked dependencies with `pnpm install --frozen-lockfile`. Use the project's Wrangler via `pnpm exec wrangler`, not a global copy.
+
+In a fresh checkout, seed an **empty local** D1 database from `src/lib/schema.ts`:
+
+```sh
+mkdir -p .wrangler
+bootstrap=$(mktemp -d .wrangler/bootstrap.XXXXXX)
+pnpm exec drizzle-kit generate --dialect sqlite --schema ./src/lib/schema.ts --out "$bootstrap" --name local_init
+pnpm exec wrangler d1 execute DB --local --file "$bootstrap/0000_local_init.sql"
+```
+
+This bootstraps tables, not test data. Don't reapply the bootstrap to an existing database. Local D1 data persists under the ignored `.wrangler/state` directory.
+
+Create `.env.local` if it does not already exist:
+
+```sh
+(umask 077; printf 'BETTER_AUTH_SECRET=%s\nBETTER_AUTH_URL=http://localhost:3000\n' \
+  "$(openssl rand -hex 32)" > .env.local)
+pnpm dev
+```
+
+Open `http://localhost:3000`. `next.config.ts` initializes the OpenNext binding proxy only for `next dev`, with remote bindings disabled, so the app uses local D1 without Cloudflare login. For a VM HTTPS proxy, pass the actual host (no scheme) and origin:
+
+```sh
+vm_host=your-vm.example.com
+SPLIT_DEV_HOST="$vm_host" BETTER_AUTH_URL="https://$vm_host" \
+  pnpm dev --hostname 0.0.0.0 --port 8000
+```
+
+Keep auth secrets and Cloudflare credentials out of Git. Use throwaway accounts and expense data locally.
+
+## Build and verify
+
+| Command | Purpose |
+| --- | --- |
+| `pnpm exec tsc --noEmit` | Type-check the application. |
+| `pnpm build` | Build Next.js (requires access to Google Fonts at build time). |
+| `pnpm worker:build` | Build Next.js and bundle `.open-next/worker.js` and assets for Cloudflare Workers. |
+| `CI=1 pnpm exec wrangler dev --local --var BETTER_AUTH_URL:http://localhost:8787` | Run the built Worker locally with remote bindings disabled. |
+| `pnpm cf-typegen` | Regenerate binding types after changes to `wrangler.jsonc`. |
+
+For a manual smoke test, check that signed-out `/` redirects to `/signin`; then sign up or sign in, create a group, add an expense, and check balances and settlement behavior. Verify access checks with a second account outside the group when changing group-scoped code. There is no automated test runner configured.
+
+## Cloudflare account operations
+
+- The checked-in Wrangler config points at remote D1 and Flagship resources. A build is not a deployment; `pnpm preview` uses that config and is not the isolated local smoke-test command.
+- `pnpm upload` and `pnpm deploy` build and contact Cloudflare. Confirm the account and environment before running either.
+- `pnpm db:push` changes a remote D1 schema. It uses `drizzle.config.ts` and the target `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_DATABASE_ID`, and `CLOUDFLARE_D1_TOKEN`. Do not use it for local setup.
 
 ## Current Tooling Gotchas
 - `pnpm lint` is not a valid verification step right now: the script is `next lint`, which fails under this Next version by treating `lint` as a project directory.
 - `pnpm exec eslint .` also currently fails with the checked-in flat config/Next ESLint config combination, so do not present lint as passing unless the config is fixed.
-- There is no test runner or test script configured; do not invent one.
+- Keep generated Worker JavaScript out of TypeScript program inputs; TypeScript can overflow while inferring types from the bundle.
 
 ## Cloudflare / OpenNext Notes
 - `wrangler.jsonc` points Worker `main` at `.open-next/worker.js`; run `pnpm worker:build` before using Wrangler output directly.

@@ -27,8 +27,12 @@ A single Next.js app deployed entirely on Cloudflare:
 
 ## Development
 
+See [AGENTS.md](AGENTS.md) for the local D1 bootstrap, auth configuration,
+and build and smoke-test commands. Use the local workflow before running any
+command that connects to the Cloudflare account.
+
 ```sh
-pnpm install
+pnpm install --frozen-lockfile
 pnpm dev        # dev server (getCloudflareContext works via initOpenNextCloudflareForDev)
 ```
 
@@ -48,6 +52,6 @@ pnpm db:push
 Deploy to Cloudflare:
 
 ```sh
-pnpm preview    # build + local preview via wrangler
+pnpm preview    # build + Wrangler preview using the configured bindings
 pnpm deploy     # build + deploy
 ```
