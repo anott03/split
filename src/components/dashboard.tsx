@@ -1,5 +1,5 @@
+import type { BalanceCalculation } from "@/lib/balances";
 import type {
-	Balance,
 	ExpenseRow,
 	SettlementRow,
 	UserSummary,
@@ -26,7 +26,7 @@ type Props = {
 	activeGroup: GroupSummary;
 	groupMembers: GroupMember[];
 	expenses: ExpenseRow[];
-	balances: Balance[];
+	balanceCalculation: BalanceCalculation;
 	settlements: SettlementRow[];
 };
 
@@ -38,7 +38,7 @@ export function Dashboard({
 	activeGroup,
 	groupMembers,
 	expenses,
-	balances,
+	balanceCalculation,
 	settlements,
 }: Props) {
 	return (
@@ -75,7 +75,7 @@ export function Dashboard({
 				</div>
 
 				<BalancesPanel
-					balances={balances}
+					balanceCalculation={balanceCalculation}
 					users={groupMembers}
 					groupId={activeGroup.id}
 				/>
