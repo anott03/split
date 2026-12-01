@@ -7,6 +7,7 @@ import type {
 import type { GroupSummary } from "@/lib/groups";
 import { BalancesPanel } from "@/components/balances-panel";
 import { CreateGroupDialog } from "@/components/create-group-dialog";
+import { ExportGroupButton } from "@/components/export-group-button";
 import { ExpenseList } from "@/components/expense-list";
 import { GroupSwitcher } from "@/components/group-switcher";
 import { ManageMembersDialog } from "@/components/manage-members-dialog";
@@ -61,6 +62,7 @@ export function Dashboard({
 						members={groupMembers}
 						allUsers={allUsers}
 					/>
+					<ExportGroupButton groupId={activeGroup.id} />
 					<CreateGroupDialog
 						allUsers={allUsers}
 						currentUserId={currentUser.id}

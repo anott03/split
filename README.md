@@ -9,6 +9,35 @@ Features:
 - **Settlements** — record payments between members (stored alongside expenses)
 - **Balances** — simplified debts computed from expenses and settlements, so you always know who owes whom
 
+## Export group data
+
+Select a group and click **Export CSV** beside the group controls. Any current
+member can download that group's data. The export reads fresh server data,
+regardless of expense table filters, and does not change the selected group.
+
+The UTF-8 CSV uses a single table with a `record_type` column:
+
+- `group` preserves the group's ID and name, even without transactions.
+- `member` lists each current member in the `to_user_*` columns.
+- `expense` has one row per participant. `from_user_*` identifies the payer,
+  `to_user_*` the participant, and `split_amount_usd` their share.
+  `amount_usd` repeats the transaction total. Deduplicate by `transaction_id`
+  before summing totals across expense rows.
+- `settlement` records payments from one user to another.
+- `balance` records current simplified debts from debtor to creditor.
+
+Amounts are USD with two decimal places. Dates are ISO 8601 in UTC. Names and
+emails are included, including former members referenced by transactions. Treat
+the downloaded file as private. Text that could be interpreted as a spreadsheet
+formula is prefixed with an apostrophe. Fields are quoted, with escaped quotes
+and CRLF record separators. A UTF-8 BOM supports spreadsheet Unicode detection.
+
+Run the export regression tests with:
+
+```sh
+node --import tsx --test src/lib/group-export.test.ts
+```
+
 ## Architecture
 
 A single Next.js app deployed entirely on Cloudflare:
