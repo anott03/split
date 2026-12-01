@@ -59,3 +59,10 @@ export function formatRelativeDate(date: Date): string {
 	if (days < 7) return `${days}d ago`;
 	return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
+
+/**
+ * Format integer cents as a plain decimal string, e.g. 1234 -> "12.34".
+ */
+export function centsToDecimal(cents: number): string {
+	return formatCents(cents).replace("$", "");
+}
