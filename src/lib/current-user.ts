@@ -98,6 +98,12 @@ async function findUserByEmail(email: string): Promise<CurrentUser | undefined> 
 	};
 }
 
+// Read-only lookup for GET endpoints that must not provision accounts.
+export async function getExistingSignedInUser(): Promise<CurrentUser | undefined> {
+	const email = await resolveSignedInEmail();
+	return email ? findUserByEmail(email) : undefined;
+}
+
 export async function findPendingEmailOwner(
 	email: string,
 ): Promise<PendingEmailOwner | undefined> {
