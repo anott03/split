@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowRight, ChevronDown, Trash2 } from "lucide-react";
+import { ArrowRight, ChevronDown } from "lucide-react";
 import { toast } from "sonner";
 
+import { ConfirmDeleteButton } from "@/components/confirm-delete-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { deleteSettlementAction } from "@/lib/expenses-actions";
@@ -89,15 +90,11 @@ export function SettlementsList({ settlements }: Props) {
 										<span className="tabular-nums">
 											{formatCents(s.amountCents)}
 										</span>
-										<Button
-											variant="ghost"
-											size="icon-sm"
-											onClick={() => handleDelete(s.id)}
+										<ConfirmDeleteButton
+											onConfirm={() => handleDelete(s.id)}
 											disabled={pendingDeleteId === s.id}
-											aria-label="delete settlement"
-										>
-											<Trash2 />
-										</Button>
+											label="delete settlement"
+										/>
 									</div>
 								</li>
 							))}
