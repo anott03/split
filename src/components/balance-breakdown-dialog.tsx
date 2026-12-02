@@ -1,5 +1,7 @@
 "use client";
 
+import { ArrowRight } from "lucide-react";
+
 import {
 	Dialog,
 	DialogContent,
@@ -9,7 +11,7 @@ import {
 	DialogTrigger,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import type { BalanceCalculation, BalancePosition } from "@/lib/balances";
+import type { BalanceCalculation, BalanceMatch, BalancePosition } from "@/lib/balances";
 import { formatCents } from "@/lib/format";
 
 const transactionDate = new Intl.DateTimeFormat("en-US", {
@@ -61,7 +63,7 @@ function PersonBalance({
 				{contributions.map((entry) => {
 					const isSettlement = entry.kind === "settlement";
 					const { name } = entry.counterparty;
-					const expenseShare = entry.isPayer ? `Covered ${name}’s share` : `Share covered by ${name}`;
+					const expenseShare = entry.isPayer ? `Paid for ${name}` : `Paid by ${name}`;
 					const settlement = entry.isPayer ? `Sent to ${name}` : `Received from ${name}`;
 
 					return (
@@ -70,7 +72,7 @@ function PersonBalance({
 							className="flex items-baseline justify-between gap-3 py-2"
 						>
 							<div className="min-w-0 wrap-anywhere">
-								<p>{isSettlement ? "Recorded settlement" : entry.description}</p>
+								<p>{isSettlement ? "Settlement" : entry.description}</p>
 								<p className="text-xs text-muted-foreground">
 									{isSettlement ? settlement : expenseShare}
 									{" · "}{transactionDate.format(entry.createdAt)}
@@ -84,6 +86,32 @@ function PersonBalance({
 				})}
 			</ul>
 		</details>
+	);
+}
+
+function PaymentStep({ debtor, creditor, amountCents, debtBeforeCents, creditBeforeCents }: BalanceMatch) {
+	return (
+		<li className="rounded-md border px-3 py-2 marker:text-xs marker:font-semibold">
+			<p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-semibold">
+				<span className="flex min-w-0 items-center gap-2 wrap-anywhere">
+					<span>{debtor.name}</span>
+					<span className="sr-only">pays</span>
+					<ArrowRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+					<span>{creditor.name}</span>
+				</span>
+				<span className="wrap-anywhere tabular-nums">{formatCents(amountCents)}</span>
+			</p>
+			<dl className="mt-2 grid grid-cols-2 gap-2 border-t pt-2 text-xs tabular-nums">
+				<div className="min-w-0 wrap-anywhere">
+					<dt className="text-muted-foreground">Debt</dt>
+					<dd>{formatCents(debtBeforeCents)} → <strong>{formatCents(debtBeforeCents - amountCents)}</strong></dd>
+				</div>
+				<div className="min-w-0 wrap-anywhere">
+					<dt className="text-muted-foreground">Credit</dt>
+					<dd>{formatCents(creditBeforeCents)} → <strong>{formatCents(creditBeforeCents - amountCents)}</strong></dd>
+				</div>
+			</dl>
+		</li>
 	);
 }
 
@@ -101,19 +129,13 @@ export function BalanceBreakdownDialog({ positions, matches }: BalanceCalculatio
 			<DialogContent className="min-w-0 gap-6 font-mono sm:max-w-xl">
 				<DialogHeader className="pr-8">
 					<DialogTitle>Balance breakdown</DialogTitle>
-					<DialogDescription>
-						Follow the recorded transactions from individual shares to the
-						suggested payments.
+					<DialogDescription className="sr-only">
+						See how recorded transactions add up to the suggested payments.
 					</DialogDescription>
 				</DialogHeader>
 
 				<section className="grid min-w-0 gap-2">
-					<h3 className="font-semibold">1. Add up each person’s balance</h3>
-					<p className="text-muted-foreground">
-						Each share adds to the balance of the person who paid and subtracts
-						from the person it covered. A recorded settlement does the same for
-						the sender and recipient. Paying your own share has no effect.
-					</p>
+					<h3 className="font-semibold">1. Net balances</h3>
 
 					{positions.length === 0 ? (
 						<p className="text-muted-foreground">
@@ -122,7 +144,7 @@ export function BalanceBreakdownDialog({ positions, matches }: BalanceCalculatio
 					) : (
 						<>
 							<p className="text-xs text-muted-foreground">
-								Select a person to see the transactions behind their total.
+								Expand a name to see their transactions.
 							</p>
 							<div
 								aria-hidden="true"
@@ -143,34 +165,32 @@ export function BalanceBreakdownDialog({ positions, matches }: BalanceCalculatio
 				</section>
 
 				<section className="grid min-w-0 gap-2">
-					<h3 className="font-semibold">2. Match debts to credits</h3>
+					<h3 className="font-semibold">2. Suggested payments</h3>
 					{matches.length === 0 ? (
-						<p className="text-muted-foreground">All balances are zero. No payments needed.</p>
+						<p className="text-muted-foreground">No payments needed.</p>
 					) : (
 						<>
-							<p className="text-muted-foreground">
-								Split orders debts and credits from largest to smallest, then
-								matches the first person on each list. The suggested payment is
-								the smaller of the two remaining amounts. When one person reaches
-								zero, Split moves to the next person on their list.
+							<p className="text-xs text-muted-foreground">
+								Debt and credit: before → after each payment.
 							</p>
-							<ol className="list-decimal space-y-3 pl-6">
-								{matches.map(({ debtor, creditor, amountCents, debtBeforeCents, creditBeforeCents }) => (
-									<li key={`${debtor.id}-${creditor.id}`} className="wrap-anywhere pl-1 tabular-nums">
-										<p className="font-semibold">
-											{debtor.name} pays {creditor.name} {formatCents(amountCents)}
-										</p>
-										<p className="text-xs text-muted-foreground">
-											{debtor.name}’s debt: {formatCents(debtBeforeCents)} → {formatCents(debtBeforeCents - amountCents)}
-											<br />
-											{creditor.name}’s credit: {formatCents(creditBeforeCents)} → {formatCents(creditBeforeCents - amountCents)}
-										</p>
-									</li>
+							<ol className="list-decimal space-y-2 pl-5">
+								{matches.map((match) => (
+									<PaymentStep key={`${match.debtor.id}-${match.creditor.id}`} {...match} />
 								))}
 							</ol>
 						</>
 					)}
 				</section>
+
+				<details className="text-xs text-muted-foreground">
+					<summary className="w-fit cursor-pointer rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+						Calculation rules
+					</summary>
+					<ul className="mt-2 list-disc space-y-1 pl-5">
+						<li>Paying for someone adds to your balance and subtracts from theirs. Your own share is skipped.</li>
+						<li>Split sorts debts and credits largest first. Each payment covers the smaller amount. When a balance reaches zero, Split moves to the next person on that list.</li>
+					</ul>
+				</details>
 			</DialogContent>
 		</Dialog>
 	);
