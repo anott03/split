@@ -3,8 +3,10 @@
 import { useState } from "react";
 import { HandCoins } from "lucide-react";
 
-import type { Balance, UserSummary } from "@/lib/expenses";
+import type { BalanceCalculation, BalanceMatch } from "@/lib/balances";
+import type { UserSummary } from "@/lib/expenses";
 import { formatCents } from "@/lib/format";
+import { BalanceBreakdownDialog } from "@/components/balance-breakdown-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -13,18 +15,21 @@ import {
 } from "@/components/settle-up-dialog";
 
 type Props = {
-	balances: Balance[];
+	balanceCalculation: BalanceCalculation;
 	users: UserSummary[];
 	groupId: string;
 };
 
-export function BalancesPanel({ balances, users, groupId }: Props) {
+export function BalancesPanel({ balanceCalculation, users, groupId }: Props) {
 	const [open, setOpen] = useState(false);
 	const [prefill, setPrefill] = useState<SettleUpPrefill | undefined>(
 		undefined,
 	);
+	const balances = [...balanceCalculation.matches].sort(
+		(a, b) => b.amountCents - a.amountCents,
+	);
 
-	function openWithPrefill(b: Balance) {
+	function openWithPrefill(b: BalanceMatch) {
 		setPrefill({
 			fromUserId: b.debtor.id,
 			toUserId: b.creditor.id,
@@ -41,14 +46,17 @@ export function BalancesPanel({ balances, users, groupId }: Props) {
 	return (
 		<>
 			<Card>
-				<CardHeader className="flex flex-row justify-between items-center">
+				<CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
 					<CardTitle className="font-mono lowercase tracking-tight">
 						balances
 					</CardTitle>
-					<Button variant="outline" size="sm" onClick={openBlank}>
-						<HandCoins />
-						settle up
-					</Button>
+					<div className="flex flex-wrap items-center gap-2">
+						<BalanceBreakdownDialog key={groupId} {...balanceCalculation} />
+						<Button variant="outline" size="sm" onClick={openBlank}>
+							<HandCoins />
+							settle up
+						</Button>
+					</div>
 				</CardHeader>
 				<CardContent>
 					{balances.length === 0 ? (

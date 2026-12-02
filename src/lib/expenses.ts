@@ -1,5 +1,6 @@
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, ne } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
+import { calculateBalances } from "@/lib/balances";
 import { db } from "@/lib/db";
 import { expense, expenseSplit, user } from "@/lib/schema";
 import { Effect, Data } from "effect";
@@ -30,12 +31,6 @@ export type SettlementRow = {
 	createdAt: Date;
 	from: UserSummary;
 	to: UserSummary;
-};
-
-export type Balance = {
-	creditor: UserSummary;
-	debtor: UserSummary;
-	amountCents: number;
 };
 
 export class ListExpensesError extends Data.TaggedError("ListExpensesError")<{
@@ -158,88 +153,35 @@ export function listSettlements(groupId: string) {
     });
 }
 
-/**
- * Compute simplified debts within a single group. Aggregate each member's
- * net position across all expenses and settlements, then greedily match
- * the largest debtors with the largest creditors.
- */
 export function computeBalances(groupId: string) {
     return Effect.gen(function*() {
+        const shareFor = alias(user, "share_for");
         const rows = yield* Effect.tryPromise({
             try: () => db
                 .select({
-                    creditorId: expense.paidByUserId,
-                    creditorName: user.name,
-                    creditorEmail: user.email,
-                    debtorId: expenseSplit.userId,
-                    totalCents: sql<number>`SUM(${expenseSplit.amountCents})`,
+                    transactionId: expense.id,
+                    kind: expense.kind,
+                    description: expense.description,
+                    createdAt: expense.createdAt,
+                    paidBy: { id: user.id, name: user.name },
+                    shareFor: { id: shareFor.id, name: shareFor.name },
+                    amountCents: expenseSplit.amountCents,
                 })
                 .from(expenseSplit)
                 .innerJoin(expense, eq(expense.id, expenseSplit.expenseId))
                 .innerJoin(user, eq(user.id, expense.paidByUserId))
+                .innerJoin(shareFor, eq(shareFor.id, expenseSplit.userId))
                 .where(
                     and(
                         ne(expenseSplit.userId, expense.paidByUserId),
                         eq(expense.groupId, groupId),
                     ),
                 )
-                .groupBy(expense.paidByUserId, expenseSplit.userId),
+                // Preserve the original grouped query's pair order for tied balances.
+                .orderBy(expense.paidByUserId, expenseSplit.userId, expense.id),
             catch: (cause) => new ComputeBalancesError({ cause }),
         });
 
-        // We need names for the debtors too. Pull every referenced user in one go.
-        const debtorIds = Array.from(new Set(rows.map((r) => r.debtorId)));
-        const creditorIds = Array.from(new Set(rows.map((r) => r.creditorId)));
-        const allIds = Array.from(new Set([...debtorIds, ...creditorIds]));
-        const userMap = new Map<string, UserSummary>();
-        if (allIds.length > 0) {
-            const userRows = yield* Effect.tryPromise({
-                try: () => db
-                    .select({ id: user.id, name: user.name, email: user.email })
-                    .from(user),
-                catch: (cause) => new ComputeBalancesError({ cause }),
-            });
-            for (const u of userRows) userMap.set(u.id, u);
-        }
-
-        // Net position per user, where positive is owed money
-        // and negative is owes money
-        const net = new Map<string, number>();
-        for (const row of rows) {
-            const total = Number(row.totalCents);
-            net.set(row.creditorId, (net.get(row.creditorId) ?? 0) + total);
-            net.set(row.debtorId, (net.get(row.debtorId) ?? 0) - total);
-        }
-
-        // Repeatedly match the largest debtor with the largest 
-        // creditor, settling min(remaining debt, credit)
-        const debtors = Array.from(net.entries())
-            .filter(([, v]) => v < 0)
-            .sort((a, b) => a[1] - b[1]); // most negative first
-        const creditors = Array.from(net.entries())
-            .filter(([, v]) => v > 0)
-            .sort((a, b) => b[1] - a[1]); // largest credit first
-
-        const balances: Balance[] = [];
-        let i = 0;
-        let j = 0;
-        while (i < debtors.length && j < creditors.length) {
-            const [debtorId, debt] = debtors[i];
-            const [creditorId, credit] = creditors[j];
-            const amount = Math.min(-debt, credit);
-
-            const debtor = userMap.get(debtorId);
-            const creditor = userMap.get(creditorId);
-            if (debtor && creditor) {
-                balances.push({ creditor, debtor, amountCents: amount });
-            }
-
-            debtors[i][1] = debt + amount;
-            creditors[j][1] = credit - amount;
-            if (debtors[i][1] === 0) i++;
-            if (creditors[j][1] === 0) j++;
-        }
-
-        return balances.sort((a, b) => b.amountCents - a.amountCents);
+        return calculateBalances(rows);
     });
 }

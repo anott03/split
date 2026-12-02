@@ -68,12 +68,12 @@ export default async function Home() {
 		);
 	}
 
-	const { groupMembers, expenses, settlements, balances } = await Effect.runPromise(
+	const { groupMembers, expenses, settlements, balanceCalculation } = await Effect.runPromise(
         Effect.all({
             groupMembers: listGroupMembers(activeGroup.id),
             expenses: listExpenses(activeGroup.id),
             settlements: listSettlements(activeGroup.id),
-            balances: computeBalances(activeGroup.id),
+            balanceCalculation: computeBalances(activeGroup.id),
         }, { concurrency: "unbounded" })
 	);
 
@@ -86,7 +86,7 @@ export default async function Home() {
 			activeGroup={activeGroup}
 			groupMembers={groupMembers}
 			expenses={expenses}
-			balances={balances}
+			balanceCalculation={balanceCalculation}
 			settlements={settlements}
 		/>
 	);
