@@ -11,7 +11,7 @@ import {
 	DialogTrigger,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import type { BalanceCalculation, BalanceMatch, BalancePosition } from "@/lib/balances";
+import type { BalanceCalculation, BalanceMatch, BalancePosition, DirectDebt } from "@/lib/balances";
 import { formatCents } from "@/lib/format";
 
 const transactionDate = new Intl.DateTimeFormat("en-US", {
@@ -19,7 +19,7 @@ const transactionDate = new Intl.DateTimeFormat("en-US", {
 });
 
 function PersonBalance({
-	position: { person, netCents, contributions },
+	position: { person, netCents, owesCents, isOwedCents, contributions },
 	maxNetCents,
 }: {
 	position: BalancePosition;
@@ -37,6 +37,11 @@ function PersonBalance({
 						? `settled · ${formatCents(0)}`
 						: `${status} ${formatCents(Math.abs(netCents))}`}
 				</span>
+				{owesCents > 0 && isOwedCents > 0 && (
+					<span className="mt-1 block text-xs text-muted-foreground tabular-nums">
+						{formatCents(isOwedCents)} to receive − {formatCents(owesCents)} to pay
+					</span>
+				)}
 				<span
 					aria-hidden="true"
 					className="mt-2 grid h-2 grid-cols-2 rounded-sm bg-muted"
@@ -89,18 +94,32 @@ function PersonBalance({
 	);
 }
 
-function PaymentStep({ debtor, creditor, amountCents, debtBeforeCents, creditBeforeCents }: BalanceMatch) {
+function TransferLine({ debtor, creditor, amountCents, verb }: DirectDebt & { verb: "owes" | "pays" }) {
+	return (
+		<p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-semibold">
+			<span className="flex min-w-0 items-center gap-2 wrap-anywhere">
+				<span>{debtor.name}</span>
+				<span className="sr-only">{verb}</span>
+				<ArrowRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+				<span>{creditor.name}</span>
+			</span>
+			<span className="wrap-anywhere tabular-nums">{formatCents(amountCents)}</span>
+		</p>
+	);
+}
+
+function PaymentStep({ directAmountCents, debtBeforeCents, creditBeforeCents, ...payment }: BalanceMatch) {
+	const { amountCents } = payment;
 	return (
 		<li className="rounded-md border px-3 py-2 marker:text-xs marker:font-semibold">
-			<p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-semibold">
-				<span className="flex min-w-0 items-center gap-2 wrap-anywhere">
-					<span>{debtor.name}</span>
-					<span className="sr-only">pays</span>
-					<ArrowRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-					<span>{creditor.name}</span>
-				</span>
-				<span className="wrap-anywhere tabular-nums">{formatCents(amountCents)}</span>
-			</p>
+			<TransferLine {...payment} verb="pays" />
+			{directAmountCents < amountCents && (
+				<p className="mt-1 text-xs text-muted-foreground">
+					{directAmountCents === 0
+						? "New payee after combining debts"
+						: `Only ${formatCents(directAmountCents)} owed directly`}
+				</p>
+			)}
 			<dl className="mt-2 grid grid-cols-2 gap-2 border-t pt-2 text-xs tabular-nums">
 				<div className="min-w-0 wrap-anywhere">
 					<dt className="text-muted-foreground">Debt</dt>
@@ -115,7 +134,7 @@ function PaymentStep({ debtor, creditor, amountCents, debtBeforeCents, creditBef
 	);
 }
 
-export function BalanceBreakdownDialog({ positions, matches }: BalanceCalculation) {
+export function BalanceBreakdownDialog({ directDebts, positions, matches }: BalanceCalculation) {
 	const maxNetCents = positions.reduce(
 		(max, { netCents }) => Math.max(max, Math.abs(netCents)),
 		1,
@@ -135,7 +154,25 @@ export function BalanceBreakdownDialog({ positions, matches }: BalanceCalculatio
 				</DialogHeader>
 
 				<section className="grid min-w-0 gap-2">
-					<h3 className="font-semibold">1. Net balances</h3>
+					<h3 className="font-semibold">1. Direct debts</h3>
+					{directDebts.length === 0 ? (
+						<p className="text-muted-foreground">No outstanding debts between pairs.</p>
+					) : (
+						<>
+							<p className="text-xs text-muted-foreground">Who owes whom before combining balances.</p>
+							<ul className="grid gap-2 sm:grid-cols-2">
+								{directDebts.map((debt) => (
+										<li key={`${debt.debtor.id}-${debt.creditor.id}`} className="min-w-0 rounded-md border px-3 py-2">
+										<TransferLine {...debt} verb="owes" />
+									</li>
+								))}
+							</ul>
+						</>
+					)}
+				</section>
+
+				<section className="grid min-w-0 gap-2">
+					<h3 className="font-semibold">2. Combine each person’s debts and credits</h3>
 
 					{positions.length === 0 ? (
 						<p className="text-muted-foreground">
@@ -165,11 +202,16 @@ export function BalanceBreakdownDialog({ positions, matches }: BalanceCalculatio
 				</section>
 
 				<section className="grid min-w-0 gap-2">
-					<h3 className="font-semibold">2. Suggested payments</h3>
+					<h3 className="font-semibold">3. Suggested payments</h3>
 					{matches.length === 0 ? (
 						<p className="text-muted-foreground">No payments needed.</p>
 					) : (
 						<>
+							{matches.some((match) => match.directAmountCents < match.amountCents) && (
+								<p className="text-xs text-muted-foreground">
+									Split matches what’s left across the group. That can change who you pay.
+								</p>
+							)}
 							<p className="text-xs text-muted-foreground">
 								Debt and credit: before → after each payment.
 							</p>
