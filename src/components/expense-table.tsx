@@ -12,10 +12,11 @@ import {
 	type PaginationState,
 	type SortingState,
 } from "@tanstack/react-table";
-import { ArrowUpDown, Trash2 } from "lucide-react";
+import { ArrowUpDown } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDeleteButton } from "@/components/confirm-delete-button";
 import { EditExpenseDialog } from "@/components/new-expense-dialog";
 import {
 	Select,
@@ -156,15 +157,11 @@ export function ExpenseTable({
 						groupId={groupId}
 						expense={row.original}
 					/>
-					<Button
-						variant="ghost"
-						size="icon-sm"
-						onClick={() => handleDelete(row.original.id)}
+					<ConfirmDeleteButton
+						onConfirm={() => handleDelete(row.original.id)}
 						disabled={pendingDeleteId === row.original.id}
-						aria-label="delete expense"
-					>
-						<Trash2 />
-					</Button>
+						label="delete expense"
+					/>
 				</div>
 			),
 			enableSorting: false,
