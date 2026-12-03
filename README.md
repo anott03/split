@@ -7,7 +7,10 @@ Features:
 - **Groups** — create a group, invite members, and switch between multiple groups
 - **Expenses** — log expenses paid by one member and split among others
 - **Settlements** — record payments between members (stored alongside expenses)
+- **CSV export** — download all transactions for the active group from its gear menu (**Group settings → Export CSV**)
 - **Balances** — simplified debts computed from expenses and settlements, so you always know who owes whom
+
+The CSV includes one `expense` or `settlement` row per transaction, with the payer and total in USD. Related `expense_split` and `settlement_recipient` rows share the transaction ID and show each participant’s amount. Sum only the transaction rows if you want totals without counting splits twice. Dates are in UTC. Only current group members can export.
 
 ## Architecture
 
@@ -19,7 +22,7 @@ A single Next.js app deployed entirely on Cloudflare:
 - **Cloudflare Access** — authentication happens at the edge (one-time PIN). The app verifies the `Cf-Access-Jwt-Assertion` JWT and maps its email to a `user` row (`src/lib/current-user.ts`). The Access application is deployed by the `access` Alchemy stage.
 - **Feature flags** — creating a `user` row for a never-seen email is gated behind a Cloudflare Flagship boolean flag (`sign-up-enabled`, `FLAGS` binding in `alchemy.run.ts`); see `src/lib/flags.ts`.
 - **Effect** — server-side data access (`src/lib/expenses.ts`, `src/lib/groups.ts`) and mutations (`src/lib/*-actions.ts`) use `Effect` for typed, composable error handling. All mutations validate the current user and group membership before touching the database.
-- **Telemetry** — Cloudflare Workers Logs + Traces. Effect spans (one per server action, page render, and D1 query) are mirrored into Workers Traces alongside Cloudflare's automatic spans, and logs are structured. Cloudflare can optionally export both to an OTLP collector; see [Telemetry](#telemetry).
+- **Telemetry** — Cloudflare Workers Logs + Traces. Effect spans (one per server action, page render, API route, and D1 query) are mirrored into Workers Traces alongside Cloudflare's automatic spans, and logs are structured. Cloudflare can optionally export both to an OTLP collector; see [Telemetry](#telemetry).
 - **Tailwind v4 + shadcn/ui (base-nova)** — component styling, with `lucide-react` icons and `sonner` toasts.
 
 ### Data model
