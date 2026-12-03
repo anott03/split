@@ -55,7 +55,9 @@ export function listUserGroups(userId: string) {
             .where(eq(groupMember.userId, userId))
             .orderBy(asc(group.name)),
         catch: (cause) => new ListUserGroupsError({ cause }),
-    });
+    }).pipe(
+        Effect.withSpan("listUserGroups", { attributes: { "enduser.id": userId } }),
+    );
 }
 
 /**
@@ -77,7 +79,9 @@ export function isGroupMember(userId: string, groupId: string) {
             catch: (cause) => new IsGroupMemberError({ cause }),
         });
         return rows.length > 0;
-    });
+    }).pipe(
+        Effect.withSpan("isGroupMember", { attributes: { "enduser.id": userId, "split.group.id": groupId } }),
+    );
 }
 
 /**
@@ -97,7 +101,9 @@ export function listGroupMembers(groupId: string) {
             .where(eq(groupMember.groupId, groupId))
             .orderBy(asc(user.name)),
         catch: (cause) => new ListGroupMembersError({ cause }),
-    });
+    }).pipe(
+        Effect.withSpan("listGroupMembers", { attributes: { "split.group.id": groupId } }),
+    );
 }
 
 /**
@@ -111,7 +117,9 @@ export function listAllUsers() {
             .where(isNull(user.placeholderGroupId))
             .orderBy(asc(user.name)),
         catch: (cause) => new ListAllUsersError({ cause }),
-    });
+    }).pipe(
+        Effect.withSpan("listAllUsers"),
+    );
 }
 
 /**
@@ -138,5 +146,7 @@ export function resolveActiveGroup(userId: string, groups?: GroupSummary[]) {
         }
 
         return userGroups[0];
-    });
+    }).pipe(
+        Effect.withSpan("resolveActiveGroup", { attributes: { "enduser.id": userId } }),
+    );
 }

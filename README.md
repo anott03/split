@@ -19,6 +19,7 @@ A single Next.js app deployed entirely on Cloudflare:
 - **Cloudflare Access** — authentication happens at the edge (one-time PIN). The app verifies the `Cf-Access-Jwt-Assertion` JWT and maps its email to a `user` row (`src/lib/current-user.ts`). The Access application is deployed by the `access` Alchemy stage.
 - **Feature flags** — creating a `user` row for a never-seen email is gated behind a Cloudflare Flagship boolean flag (`sign-up-enabled`, `FLAGS` binding in `alchemy.run.ts`); see `src/lib/flags.ts`.
 - **Effect** — server-side data access (`src/lib/expenses.ts`, `src/lib/groups.ts`) and mutations (`src/lib/*-actions.ts`) use `Effect` for typed, composable error handling. All mutations validate the current user and group membership before touching the database.
+- **Telemetry** — Cloudflare Workers Logs + Traces. Effect spans (one per server action, page render, and D1 query) are mirrored into Workers Traces alongside Cloudflare's automatic spans, and logs are structured. Cloudflare can optionally export both to an OTLP collector; see [Telemetry](#telemetry).
 - **Tailwind v4 + shadcn/ui (base-nova)** — component styling, with `lucide-react` icons and `sonner` toasts.
 
 ### Data model
@@ -74,3 +75,23 @@ pnpm deploy:access     # alchemy deploy --stage access (Cloudflare Access applic
 
 Deploy the `access` stage before the app stages: they look up the Access
 application to bind its audience tag.
+
+## Telemetry
+
+Traces and logs are recorded by Cloudflare Workers Observability and are
+visible in the Cloudflare dashboard. To also export them to an OpenTelemetry
+collector, set these in `.env` (or the process environment) before
+`pnpm run deploy` / `pnpm deploy:preview`:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otel-collector.example.com   # /v1/traces and /v1/logs are appended
+OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>         # optional
+```
+
+Alchemy then creates Workers Observability destinations for traces and logs
+and attaches them to the Worker; Cloudflare pushes the data. The collector
+must accept a `POST` with a 2xx response, since Cloudflare checks the URL when
+the destination is created or updated. Unset the endpoint to stop exporting.
+
+Under `alchemy dev` (`next dev`) there is no Workers tracing runtime, so spans
+are not recorded; logs go to the terminal.

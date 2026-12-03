@@ -1,3 +1,4 @@
+import { connection } from "next/server";
 import { getCurrentUser } from "@/lib/current-user";
 import {
 	computeBalances,
@@ -11,14 +12,15 @@ import {
 	listUserGroups,
 	resolveActiveGroup,
 } from "@/lib/groups";
+import { runEffect } from "@/lib/telemetry";
 import { Dashboard } from "@/components/dashboard";
 import { NoGroupEmptyState } from "@/components/no-group-empty-state";
 import { AccessDenied } from "@/components/access-denied";
 import { EmailClaim } from "@/components/email-claim";
 import { Effect } from "effect";
 
-export default async function Home() {
-	const result = await getCurrentUser();
+const renderHome = Effect.gen(function* () {
+	const result = yield* getCurrentUser();
 	if (result.status === "unauthenticated") {
 		return <AccessDenied reason="unauthenticated" />;
 	}
@@ -47,16 +49,14 @@ export default async function Home() {
 		defaultOpen: result.isNew,
 	};
 
-	const { activeGroup, groups, allUsers } = await Effect.runPromise(
-        Effect.gen(function* () {
-            const { groups, allUsers } = yield* Effect.all({
-                groups: listUserGroups(currentUser.id),
-                allUsers: listAllUsers(),
-            }, { concurrency: "unbounded" });
-            const activeGroup = yield* resolveActiveGroup(currentUser.id, groups);
-            return { activeGroup, groups, allUsers };
-        })
-    );
+	const { groups, allUsers } = yield* Effect.all(
+		{
+			groups: listUserGroups(currentUser.id),
+			allUsers: listAllUsers(),
+		},
+		{ concurrency: "unbounded" },
+	);
+	const activeGroup = yield* resolveActiveGroup(currentUser.id, groups);
 
 	if (!activeGroup) {
 		return (
@@ -67,15 +67,18 @@ export default async function Home() {
 			/>
 		);
 	}
+	yield* Effect.annotateCurrentSpan("split.group.id", activeGroup.id);
 
-	const { groupMembers, expenses, settlements, balanceCalculation } = await Effect.runPromise(
-        Effect.all({
-            groupMembers: listGroupMembers(activeGroup.id),
-            expenses: listExpenses(activeGroup.id),
-            settlements: listSettlements(activeGroup.id),
-            balanceCalculation: computeBalances(activeGroup.id),
-        }, { concurrency: "unbounded" })
-	);
+	const { groupMembers, expenses, settlements, balanceCalculation } =
+		yield* Effect.all(
+			{
+				groupMembers: listGroupMembers(activeGroup.id),
+				expenses: listExpenses(activeGroup.id),
+				settlements: listSettlements(activeGroup.id),
+				balanceCalculation: computeBalances(activeGroup.id),
+			},
+			{ concurrency: "unbounded" },
+		);
 
 	return (
 		<Dashboard
@@ -90,4 +93,17 @@ export default async function Home() {
 			settlements={settlements}
 		/>
 	);
+}).pipe(
+	Effect.tapCause((cause) => Effect.logError("Page render failed", cause)),
+	Effect.withSpan("page /", {
+		kind: "server",
+		attributes: { "http.route": "/" },
+	}),
+);
+
+export default async function Home() {
+	// Opt into dynamic rendering before entering Effect, so Next's prerender
+	// bailout never surfaces as a traced error.
+	await connection();
+	return runEffect(renderHome);
 }
