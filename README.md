@@ -13,12 +13,13 @@ Features:
 
 A single Next.js app deployed entirely on Cloudflare:
 
-- **Next.js 16 (App Router) + React 19** — the main page is a server component that validates the session, loads the active group's expenses and balances, and renders the dashboard. Client components handle dialogs, forms, and tables.
-- **Cloudflare Workers** — deployed via [`@opennextjs/cloudflare`](https://opennext.js.org/cloudflare), with a service binding for caching and image optimization.
+- **Next.js 16 (App Router) + React 19** — the main page is a server component that resolves the signed-in user, loads the active group's expenses and balances, and renders the dashboard. Client components handle dialogs, forms, and tables.
+- **Cloudflare Workers** — deployed with [Alchemy](https://alchemy.run) (`Cloudflare.Website.Nextjs`, built through OpenNext), with a service binding for caching and image optimization.
 - **Cloudflare D1 (SQLite)** — accessed through **Drizzle ORM**. The schema lives in `src/lib/schema.ts`; users, groups, members, expenses, and splits all live in D1. The Drizzle client (`src/lib/db.ts`) lazily proxies the D1 binding, since bindings are only available in request scope on Workers.
-- **Better Auth** — session-based authentication with the Drizzle adapter. Middleware does a fast cookie check at the edge; server components and route handlers re-validate the session for real authorization.
-- **Feature flags** — new account creation is gated behind a Cloudflare Flagship boolean flag (`sign-up-enabled`, `FLAGS` binding in `wrangler.jsonc`). It is enforced in the Better Auth before hook and mirrored in the sign-in UI; see `src/lib/flags.ts`.
-- **Effect** — server-side data access (`src/lib/expenses.ts`, `src/lib/groups.ts`) and mutations (`src/lib/*-actions.ts`) use `Effect` for typed, composable error handling. All mutations validate the session and group membership before touching the database.
+- **Cloudflare Access** — authentication happens at the edge (one-time PIN). The app verifies the `Cf-Access-Jwt-Assertion` JWT and maps its email to a `user` row (`src/lib/current-user.ts`). The Access application is deployed by the `access` Alchemy stage.
+- **Feature flags** — creating a `user` row for a never-seen email is gated behind a Cloudflare Flagship boolean flag (`sign-up-enabled`, `FLAGS` binding in `alchemy.run.ts`); see `src/lib/flags.ts`.
+- **Effect** — server-side data access (`src/lib/expenses.ts`, `src/lib/groups.ts`) and mutations (`src/lib/*-actions.ts`) use `Effect` for typed, composable error handling. All mutations validate the current user and group membership before touching the database.
+- **Telemetry** — Cloudflare Workers Logs + Traces. Effect spans (one per server action, page render, and D1 query) are mirrored into Workers Traces alongside Cloudflare's automatic spans, and logs are structured. Cloudflare can optionally export both to an OTLP collector; see [Telemetry](#telemetry).
 - **Tailwind v4 + shadcn/ui (base-nova)** — component styling, with `lucide-react` icons and `sonner` toasts.
 
 ### Data model
@@ -27,10 +28,16 @@ A single Next.js app deployed entirely on Cloudflare:
 
 ## Development
 
+Infrastructure is managed by [Alchemy](https://alchemy.run) in `alchemy.run.ts`.
+
 ```sh
 pnpm install
-pnpm dev        # dev server (getCloudflareContext works via initOpenNextCloudflareForDev)
+pnpm dev        # alchemy dev: next dev with the preview D1/Flagship bindings
 ```
+
+There is no Cloudflare Access edge locally. Set `SPLIT_DEV_EMAIL` in
+`.env.local` to act as that user. Deploys read `ACCESS_TEAM_DOMAIN`
+(`https://<team>.cloudflareaccess.com`) from `.env` or the process environment.
 
 Type checking and building:
 
@@ -39,15 +46,52 @@ pnpm exec tsc --noEmit
 pnpm build
 ```
 
-Push the schema to D1 (requires `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_DATABASE_ID`, and `CLOUDFLARE_D1_TOKEN`):
+Schema changes: edit `src/lib/schema.ts`, then generate and commit a migration:
 
 ```sh
-pnpm db:push
+pnpm db:generate
 ```
+
+The D1 databases (`split`, `split-preview`) are bound by lookup and are never
+migrated by Alchemy. Apply each new migration file deliberately, preview first:
+
+```sh
+pnpm exec wrangler d1 execute split-preview --remote --file drizzle/<migration>.sql
+pnpm exec wrangler d1 execute split --remote --file drizzle/<migration>.sql
+```
+
+D1 does not record migrations applied this way.
 
 Deploy to Cloudflare:
 
 ```sh
-pnpm preview    # build + local preview via wrangler
-pnpm deploy     # build + deploy
+pnpm plan              # alchemy plan --stage prod
+pnpm run deploy        # alchemy deploy --stage prod (`pnpm deploy` is a pnpm builtin)
+pnpm plan:preview      # alchemy plan --stage preview
+pnpm deploy:preview    # alchemy deploy --stage preview (Worker Preview of `split`)
+pnpm plan:access       # alchemy plan --stage access
+pnpm deploy:access     # alchemy deploy --stage access (Cloudflare Access application)
 ```
+
+Deploy the `access` stage before the app stages: they look up the Access
+application to bind its audience tag.
+
+## Telemetry
+
+Traces and logs are recorded by Cloudflare Workers Observability and are
+visible in the Cloudflare dashboard. To also export them to an OpenTelemetry
+collector, set these in `.env` (or the process environment) before
+`pnpm run deploy` / `pnpm deploy:preview`:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otel-collector.example.com   # /v1/traces and /v1/logs are appended
+OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>         # optional
+```
+
+Alchemy then creates Workers Observability destinations for traces and logs
+and attaches them to the Worker; Cloudflare pushes the data. The collector
+must accept a `POST` with a 2xx response, since Cloudflare checks the URL when
+the destination is created or updated. Unset the endpoint to stop exporting.
+
+Under `alchemy dev` (`next dev`) there is no Workers tracing runtime, so spans
+are not recorded; logs go to the terminal.

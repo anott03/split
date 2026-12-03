@@ -12,10 +12,11 @@ import {
 	type PaginationState,
 	type SortingState,
 } from "@tanstack/react-table";
-import { ArrowUpDown, Trash2 } from "lucide-react";
+import { ArrowUpDown } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDeleteButton } from "@/components/confirm-delete-button";
 import { EditExpenseDialog } from "@/components/new-expense-dialog";
 import {
 	Select,
@@ -34,6 +35,7 @@ import {
 } from "@/components/ui/table";
 import type { ExpenseRow, UserSummary } from "@/lib/expenses";
 import { deleteExpenseAction } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import { formatCents, formatRelativeDate } from "@/lib/format";
 
 type Props = {
@@ -61,7 +63,7 @@ export function ExpenseTable({
 
 	async function handleDelete(id: string) {
 		setPendingDeleteId(id);
-		const result = await deleteExpenseAction(id);
+		const result = await runAction(() => deleteExpenseAction(id));
 		setPendingDeleteId(null);
 		if (!result.ok) {
 			toast.error(result.error);
@@ -155,15 +157,11 @@ export function ExpenseTable({
 						groupId={groupId}
 						expense={row.original}
 					/>
-					<Button
-						variant="ghost"
-						size="icon-sm"
-						onClick={() => handleDelete(row.original.id)}
+					<ConfirmDeleteButton
+						onConfirm={() => handleDelete(row.original.id)}
 						disabled={pendingDeleteId === row.original.id}
-						aria-label="delete expense"
-					>
-						<Trash2 />
-					</Button>
+						label="delete expense"
+					/>
 				</div>
 			),
 			enableSorting: false,
