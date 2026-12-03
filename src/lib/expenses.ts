@@ -107,7 +107,9 @@ export function listExpenses(groupId: string) {
                 a.user.name.localeCompare(b.user.name),
             ),
         }));
-    });
+    }).pipe(
+        Effect.withSpan("listExpenses", { attributes: { "split.group.id": groupId } }),
+    );
 }
 
 /**
@@ -150,7 +152,9 @@ export function listSettlements(groupId: string) {
             from: { id: row.fromId, name: row.fromName, email: row.fromEmail },
             to: { id: row.toId, name: row.toName, email: row.toEmail },
         }));
-    });
+    }).pipe(
+        Effect.withSpan("listSettlements", { attributes: { "split.group.id": groupId } }),
+    );
 }
 
 export function computeBalances(groupId: string) {
@@ -183,5 +187,7 @@ export function computeBalances(groupId: string) {
         });
 
         return calculateBalances(rows);
-    });
+    }).pipe(
+        Effect.withSpan("computeBalances", { attributes: { "split.group.id": groupId } }),
+    );
 }

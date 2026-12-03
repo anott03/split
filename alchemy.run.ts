@@ -3,18 +3,17 @@ import * as Alchemy from "alchemy";
 import { Stack } from "alchemy/Stack";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 
 const WORKER_NAME = "split";
 const DOMAIN = "split.twdl.us";
 const DEV_PORT = 3000;
 
 const compatibility = {
-	date: "2026-06-01",
+	// >= 2026-07-28 for `ctx.tracing` (Effect spans mirrored into Workers Traces).
+	date: "2026-08-25",
 	flags: ["nodejs_compat", "global_fetch_strictly_public"],
-};
-
-const observability = {
-	logs: { enabled: true, invocationLogs: true },
 };
 
 const prodResources = {
@@ -26,6 +25,87 @@ const previewResources = {
 	databaseId: "8915adb9-f25c-4fa2-b2be-e9e3cc3af2c7",
 	flagshipAppId: "9d30902d-9bb8-4983-8ef7-1bf0259019a3",
 };
+
+/**
+ * Parses `OTEL_EXPORTER_OTLP_HEADERS` (`key1=value1,key2=value2`, values
+ * URL-encoded, per the OpenTelemetry exporter spec). Values stay redacted.
+ */
+const parseOtlpHeaders = (raw: string) => {
+	const headers: Record<string, Redacted.Redacted<string>> = {};
+	for (const pair of raw.split(",")) {
+		const separator = pair.indexOf("=");
+		if (separator <= 0) continue;
+		const key = pair.slice(0, separator).trim();
+		const value = pair.slice(separator + 1).trim();
+		if (!key) continue;
+		let decoded = value;
+		try {
+			decoded = decodeURIComponent(value);
+		} catch {}
+		headers[key] = Redacted.make(decoded);
+	}
+	return headers;
+};
+
+const signalUrl = (endpoint: string, signal: "traces" | "logs") => {
+	const url = new URL(endpoint);
+	url.pathname = url.pathname.replace(/\/?$/, `/v1/${signal}`);
+	return url.toString();
+};
+
+/**
+ * Optional OTLP export. When `OTEL_EXPORTER_OTLP_ENDPOINT` is set in `.env` /
+ * the process environment at deploy time, Cloudflare pushes the Worker's
+ * traces and logs to it through Workers Observability destinations. Without
+ * it, traces and logs stay in the Cloudflare dashboard only.
+ */
+const OtelDestinations = Effect.gen(function* () {
+	const nonEmpty = <A>(config: Config.Config<A>, isEmpty: (value: A) => boolean) =>
+		Config.option(config).pipe(Config.map(Option.filter((value) => !isEmpty(value))));
+	const endpoint = yield* nonEmpty(
+		Config.String("OTEL_EXPORTER_OTLP_ENDPOINT"),
+		(value) => value.trim() === "",
+	);
+	if (Option.isNone(endpoint)) return undefined;
+	const rawHeaders = yield* nonEmpty(
+		Config.Redacted("OTEL_EXPORTER_OTLP_HEADERS"),
+		(value) => Redacted.value(value).trim() === "",
+	);
+	const headers = Option.match(rawHeaders, {
+		onNone: () => ({}),
+		onSome: (value) => parseOtlpHeaders(Redacted.value(value)),
+	});
+
+	const traces = yield* Cloudflare.Workers.ObservabilityDestination("OtelTraces", {
+		url: signalUrl(endpoint.value, "traces"),
+		headers,
+		logpushDataset: "opentelemetry-traces",
+	});
+	const logs = yield* Cloudflare.Workers.ObservabilityDestination("OtelLogs", {
+		url: signalUrl(endpoint.value, "logs"),
+		headers,
+		logpushDataset: "opentelemetry-logs",
+	});
+	return { traces: traces.slug, logs: logs.slug };
+}).pipe(Effect.orDie);
+
+/**
+ * Workers Logs + Traces, exported to the OTLP destinations when configured.
+ */
+const Observability = OtelDestinations.pipe(
+	Effect.map((destinations) => ({
+		enabled: true,
+		logs: {
+			enabled: true,
+			invocationLogs: true,
+			...(destinations && { destinations: [destinations.logs] }),
+		},
+		traces: {
+			enabled: true,
+			...(destinations && { destinations: [destinations.traces] }),
+		},
+	})),
+);
 
 const bindings = (resources: {
 	databaseId: string;
@@ -78,13 +158,14 @@ const PublicAssetsApplication = Cloudflare.Access.Application("PublicAssets", {
 
 export const Website = Cloudflare.Website.Nextjs(
 	"Website",
-	Stack.useSync(({ stage }) => {
+	Effect.gen(function* () {
+		const { stage } = yield* Stack;
 		if (stage === "prod") {
 			return {
 				name: WORKER_NAME,
 				env: bindings(prodResources),
 				compatibility,
-				observability,
+				observability: yield* Observability,
 				domain: { name: DOMAIN, zoneName: "twdl.us" },
 				workersDev: { enabled: false, previewsEnabled: true },
 			};
@@ -93,7 +174,7 @@ export const Website = Cloudflare.Website.Nextjs(
 			return {
 				env: bindings(previewResources),
 				compatibility,
-				observability,
+				observability: yield* Observability,
 				preview: { of: WORKER_NAME },
 			};
 		}
@@ -104,8 +185,10 @@ export const Website = Cloudflare.Website.Nextjs(
 				dev: { mode: "hmr" as const, port: DEV_PORT },
 			};
 		}
-		throw new Error(
-			`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+		return yield* Effect.die(
+			new Error(
+				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+			),
 		);
 	}),
 );

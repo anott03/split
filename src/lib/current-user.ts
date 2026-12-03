@@ -1,12 +1,12 @@
-import { cache } from "react";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
 import { and, gt, isNull, sql } from "drizzle-orm";
-import { Option, Schema } from "effect";
+import { Data, Effect, Option, Schema } from "effect";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { headers } from "next/headers";
-import { db } from "@/lib/db";
+import { db, query } from "@/lib/db";
 import { isSignUpEnabled } from "@/lib/flags";
 import { user, userData } from "@/lib/schema";
+import { logEvent } from "@/lib/telemetry";
 
 export type CurrentUser = {
 	id: string;
@@ -29,6 +29,8 @@ export type CurrentUserResult =
 
 export const PENDING_EMAIL_TTL_MS = 60 * 60 * 1000;
 
+export class NotAuthenticated extends Data.TaggedError("NotAuthenticated")<{}> {}
+
 const accessClaims = Schema.Struct({ email: Schema.String });
 const decodeAccessClaims = Schema.decodeUnknownOption(accessClaims);
 
@@ -43,8 +45,36 @@ function getJwks(teamDomain: string) {
 	return jwks;
 }
 
-async function resolveAccessEmail(): Promise<string | undefined> {
-	const requestHeaders = await headers();
+const verifyAccessJwt = Effect.fn("auth.verifyAccessJwt")(function* (
+	token: string,
+) {
+	const { env } = yield* Effect.promise(() =>
+		getCloudflareContext({ async: true }),
+	);
+	return yield* Effect.tryPromise({
+		try: () =>
+			jwtVerify(token, getJwks(env.ACCESS_TEAM_DOMAIN), {
+				issuer: env.ACCESS_TEAM_DOMAIN,
+				audience: env.ACCESS_AUD,
+			}),
+		catch: (cause) => cause,
+	}).pipe(
+		Effect.map(({ payload }) =>
+			Option.getOrUndefined(decodeAccessClaims(payload))?.email,
+		),
+		Effect.catch((cause) =>
+			Effect.logWarning("Cloudflare Access JWT verification failed").pipe(
+				Effect.annotateLogs({ "exception.message": String(cause) }),
+				Effect.as(undefined),
+			),
+		),
+	);
+});
+
+const resolveAccessEmail = Effect.gen(function* () {
+	// Effect.promise keeps Next's dynamic-rendering signals as defects so they
+	// propagate unchanged.
+	const requestHeaders = yield* Effect.promise(() => headers());
 
 	if (process.env.NODE_ENV === "development") {
 		const devEmail = process.env.SPLIT_DEV_EMAIL;
@@ -53,116 +83,164 @@ async function resolveAccessEmail(): Promise<string | undefined> {
 
 	const token = requestHeaders.get("cf-access-jwt-assertion");
 	if (!token) return undefined;
+	return yield* verifyAccessJwt(token);
+});
 
-	const { env } = await getCloudflareContext({ async: true });
-	try {
-		const { payload } = await jwtVerify(token, getJwks(env.ACCESS_TEAM_DOMAIN), {
-			issuer: env.ACCESS_TEAM_DOMAIN,
-			audience: env.ACCESS_AUD,
-		});
-		return Option.getOrUndefined(decodeAccessClaims(payload))?.email;
-	} catch (cause) {
-		console.error("Cloudflare Access JWT verification failed", cause);
-		return undefined;
-	}
-}
+export const resolveSignedInEmail = resolveAccessEmail.pipe(
+	Effect.map((rawEmail) => rawEmail?.trim().toLowerCase()),
+);
 
-export async function resolveSignedInEmail(): Promise<string | undefined> {
-	const rawEmail = await resolveAccessEmail();
-	return rawEmail?.trim().toLowerCase();
-}
-
-async function findUserByEmail(email: string): Promise<CurrentUser | undefined> {
-	const [row] = await db
-		.select({
-			id: user.id,
-			name: user.name,
-			email: user.email,
-			pendingEmail: user.pendingEmail,
-			pendingEmailExpiresAt: user.pendingEmailExpiresAt,
-		})
-		.from(user)
-		.where(sql`lower(${user.email}) = ${email}`)
-		.orderBy(user.createdAt)
-		.limit(1);
+const findUserByEmail = Effect.fn("auth.findUserByEmail")(function* (
+	email: string,
+) {
+	const [row] = yield* query("findUserByEmail", () =>
+		db
+			.select({
+				id: user.id,
+				name: user.name,
+				email: user.email,
+				pendingEmail: user.pendingEmail,
+				pendingEmailExpiresAt: user.pendingEmailExpiresAt,
+			})
+			.from(user)
+			.where(sql`lower(${user.email}) = ${email}`)
+			.orderBy(user.createdAt)
+			.limit(1),
+	);
 	if (!row) return undefined;
 
 	const pendingIsActive =
 		row.pendingEmailExpiresAt !== null &&
 		row.pendingEmailExpiresAt.getTime() > Date.now();
-	return {
+	const found: CurrentUser = {
 		id: row.id,
 		name: row.name,
 		email: row.email,
 		pendingEmail: pendingIsActive ? row.pendingEmail : null,
 	};
-}
+	return found;
+});
 
-export async function findPendingEmailOwner(
-	email: string,
-): Promise<PendingEmailOwner | undefined> {
-	const [row] = await db
-		.select({ id: user.id, name: user.name, email: user.email })
-		.from(user)
-		.where(
-			and(
-				sql`lower(${user.pendingEmail}) = ${email}`,
-				gt(user.pendingEmailExpiresAt, new Date()),
-				isNull(user.placeholderGroupId),
-			),
-		)
-		.orderBy(user.pendingEmailExpiresAt)
-		.limit(1);
-	return row;
-}
+export const findPendingEmailOwner = Effect.fn("auth.findPendingEmailOwner")(
+	function* (email: string) {
+		const [row] = yield* query("findPendingEmailOwner", () =>
+			db
+				.select({ id: user.id, name: user.name, email: user.email })
+				.from(user)
+				.where(
+					and(
+						sql`lower(${user.pendingEmail}) = ${email}`,
+						gt(user.pendingEmailExpiresAt, new Date()),
+						isNull(user.placeholderGroupId),
+					),
+				)
+				.orderBy(user.pendingEmailExpiresAt)
+				.limit(1),
+		);
+		const owner: PendingEmailOwner | undefined = row;
+		return owner;
+	},
+);
 
-async function createUser(email: string): Promise<CurrentUser> {
+const createUser = Effect.fn("auth.createUser")(function* (email: string) {
 	const id = crypto.randomUUID();
 	const name = email.split("@")[0] || email;
 	const now = new Date();
 
-	await db
-		.insert(user)
-		.values({
-			id,
-			name,
-			email,
-			emailVerified: true,
-			createdAt: now,
-			updatedAt: now,
-		})
-		.onConflictDoNothing({ target: user.email });
+	yield* query("insertUser", () =>
+		db
+			.insert(user)
+			.values({
+				id,
+				name,
+				email,
+				emailVerified: true,
+				createdAt: now,
+				updatedAt: now,
+			})
+			.onConflictDoNothing({ target: user.email }),
+	);
 
-	const created = await findUserByEmail(email);
-	if (!created) throw new Error(`Failed to create user for ${email}`);
-
-	await db
-		.insert(userData)
-		.values({ userId: created.id })
-		.onConflictDoNothing();
-
-	return created;
-}
-
-export const getCurrentUser = cache(async (): Promise<CurrentUserResult> => {
-	const email = await resolveSignedInEmail();
-	if (!email) return { status: "unauthenticated" };
-
-	const existing = await findUserByEmail(email);
-	if (existing) return { status: "authenticated", user: existing, isNew: false };
-
-	const owner = await findPendingEmailOwner(email);
-	if (owner) return { status: "pending-email-claim", email, owner };
-
-	if (!(await isSignUpEnabled(email))) {
-		return { status: "sign-up-disabled", email };
+	const created = yield* findUserByEmail(email);
+	if (!created) {
+		return yield* Effect.die(new Error("Failed to create user"));
 	}
 
-	return { status: "authenticated", user: await createUser(email), isNew: true };
+	yield* query("insertUserData", () =>
+		db.insert(userData).values({ userId: created.id }).onConflictDoNothing(),
+	);
+
+	yield* Effect.annotateCurrentSpan("enduser.id", created.id);
+	yield* logEvent("User signed up", { "enduser.id": created.id });
+	return created;
 });
 
-export async function requireCurrentUser(): Promise<CurrentUser> {
-	const result = await getCurrentUser();
-	if (result.status !== "authenticated") throw new Error("Not authenticated");
+const signUpEnabled = (email: string) =>
+	Effect.promise(() => isSignUpEnabled(email)).pipe(
+		Effect.tap((enabled) =>
+			Effect.annotateCurrentSpan("feature_flag.result.value", enabled),
+		),
+		Effect.withSpan("flags.signUpEnabled", {
+			attributes: { "feature_flag.key": "sign-up-enabled" },
+		}),
+	);
+
+const resolveCurrentUser = Effect.gen(function* () {
+	const email = yield* resolveSignedInEmail;
+	if (!email) {
+		return { status: "unauthenticated" } satisfies CurrentUserResult;
+	}
+
+	const existing = yield* findUserByEmail(email);
+	if (existing) {
+		return {
+			status: "authenticated",
+			user: existing,
+			isNew: false,
+		} satisfies CurrentUserResult;
+	}
+
+	const owner = yield* findPendingEmailOwner(email);
+	if (owner) {
+		return {
+			status: "pending-email-claim",
+			email,
+			owner,
+		} satisfies CurrentUserResult;
+	}
+
+	if (!(yield* signUpEnabled(email))) {
+		yield* logEvent("Sign-up blocked by feature flag");
+		return { status: "sign-up-disabled", email } satisfies CurrentUserResult;
+	}
+
+	return {
+		status: "authenticated",
+		user: yield* createUser(email),
+		isNew: true,
+	} satisfies CurrentUserResult;
+});
+
+/**
+ * Resolves the Cloudflare Access identity to a `user` row, creating one when
+ * sign-up is allowed. Annotates the current span with the outcome.
+ */
+export const getCurrentUser = Effect.fn("auth.getCurrentUser")(function* () {
+	const result = yield* resolveCurrentUser;
+	yield* Effect.annotateCurrentSpan("split.auth.status", result.status);
+	if (result.status === "authenticated") {
+		yield* Effect.annotateCurrentSpan("enduser.id", result.user.id);
+	}
+	return result;
+});
+
+/**
+ * The signed-in user, or `NotAuthenticated` when there isn't one.
+ */
+export const requireCurrentUser = Effect.gen(function* () {
+	const result = yield* getCurrentUser();
+	if (result.status !== "authenticated") {
+		return yield* new NotAuthenticated();
+	}
 	return result.user;
-}
+});
