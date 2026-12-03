@@ -1,9 +1,10 @@
 import { and, asc, desc, eq } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
-import { db } from "@/lib/db";
+import { Effect } from "effect";
+import { db, query } from "@/lib/db";
 import { expense, expenseSplit, group, groupMember, user } from "@/lib/schema";
 
-export function loadGroupExport(groupId: string, userId: string) {
+function selectGroupExport(groupId: string, userId: string) {
 	const payer = alias(user, "payer");
 	const participant = alias(user, "participant");
 
@@ -36,6 +37,22 @@ export function loadGroupExport(groupId: string, userId: string) {
 		.orderBy(desc(expense.createdAt), asc(expense.id), asc(expenseSplit.userId));
 }
 
+export type GroupExportRow = Awaited<ReturnType<typeof selectGroupExport>>[number];
+
+/**
+ * All transactions and splits for `groupId`, or no rows when the group
+ * doesn't exist or `userId` isn't a member.
+ */
+export const loadGroupExport = Effect.fn("groups.loadGroupExport")(function* (
+	groupId: string,
+	userId: string,
+) {
+	const rows: GroupExportRow[] = yield* query("loadGroupExport", () =>
+		selectGroupExport(groupId, userId),
+	);
+	return rows;
+});
+
 // Quoting handles delimiters and newlines; the apostrophe prevents
 // spreadsheet formula evaluation in user-supplied text cells.
 function csvCell(value: string | number | null): string {
@@ -45,7 +62,7 @@ function csvCell(value: string | number | null): string {
 	return `"${safe.replaceAll('"', '""')}"`;
 }
 
-export function groupTransactionsCsv(rows: Awaited<ReturnType<typeof loadGroupExport>>): string {
+export function groupTransactionsCsv(rows: readonly GroupExportRow[]): string {
 	const lines = ["record_type,transaction_id,date_utc,description,amount_usd,member_id,member_name"];
 	let previousId: string | null = null;
 	for (const row of rows) {

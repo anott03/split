@@ -1,21 +1,44 @@
+import { Effect } from "effect";
 import { getExistingSignedInUser } from "@/lib/current-user";
 import { groupExportFilename, groupTransactionsCsv, loadGroupExport } from "@/lib/group-export";
+import { runEffect } from "@/lib/telemetry";
 
+const ROUTE = "/api/groups/[groupId]/export";
 const privateHeaders = { "Cache-Control": "private, no-store" };
 
-export async function GET(_request: Request, { params }: { params: Promise<{ groupId: string }> }) {
-	try {
-		const currentUser = await getExistingSignedInUser();
+const textResponse = (body: string, status: number) =>
+	new Response(body, { status, headers: privateHeaders });
+
+const exportGroup = (groupId: string) =>
+	Effect.gen(function* () {
+		yield* Effect.annotateCurrentSpan("split.group.id", groupId);
+
+		const currentUser = yield* getExistingSignedInUser();
 		if (!currentUser) {
-			return new Response("Not signed in", { status: 401, headers: privateHeaders });
+			yield* Effect.annotateCurrentSpan("http.response.status_code", 401);
+			return textResponse("Not signed in", 401);
 		}
 
-		const { groupId } = await params;
-		const rows = await loadGroupExport(groupId, currentUser.id);
+		// Membership is enforced inside the query: non-members get no rows.
+		const rows = yield* loadGroupExport(groupId, currentUser.id);
 		const first = rows[0];
 		if (!first) {
-			return new Response("Group not found", { status: 404, headers: privateHeaders });
+			yield* Effect.annotateCurrentSpan("http.response.status_code", 404);
+			return textResponse("Group not found", 404);
 		}
+
+		const transactions = new Set(rows.flatMap((row) => (row.id === null ? [] : [row.id])));
+		yield* Effect.annotateCurrentSpan({
+			"http.response.status_code": 200,
+			"split.export.transaction_count": transactions.size,
+		});
+		yield* Effect.logInfo("Group transactions exported").pipe(
+			Effect.annotateLogs({
+				"enduser.id": currentUser.id,
+				"split.group.id": groupId,
+				"split.export.transaction_count": transactions.size,
+			}),
+		);
 
 		return new Response(groupTransactionsCsv(rows), {
 			headers: {
@@ -25,8 +48,20 @@ export async function GET(_request: Request, { params }: { params: Promise<{ gro
 				"X-Content-Type-Options": "nosniff",
 			},
 		});
-	} catch (error) {
-		console.error("Group CSV export failed", error);
-		return new Response("Unable to export group transactions", { status: 500, headers: privateHeaders });
+	}).pipe(
+		Effect.tapCause((cause) => Effect.logError("Group CSV export failed", cause)),
+		Effect.withSpan(`GET ${ROUTE}`, {
+			kind: "server",
+			attributes: { "http.request.method": "GET", "http.route": ROUTE },
+		}),
+	);
+
+export async function GET(_request: Request, { params }: { params: Promise<{ groupId: string }> }) {
+	const { groupId } = await params;
+	try {
+		return await runEffect(exportGroup(groupId));
+	} catch {
+		// Already logged and recorded on the span.
+		return textResponse("Unable to export group transactions", 500);
 	}
 }
