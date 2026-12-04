@@ -68,7 +68,11 @@ function PersonBalance({
 				{contributions.map((entry) => {
 					const isSettlement = entry.kind === "settlement";
 					const { name } = entry.counterparty;
-					const expenseShare = entry.isPayer ? `Paid for ${name}` : `Paid by ${name}`;
+					// Negative expenses (refunds, discounts) move the balance back toward the participant.
+					const isCredit = entry.isPayer ? entry.deltaCents < 0 : entry.deltaCents > 0;
+					const expenseShare = isCredit
+						? entry.isPayer ? `Credit for ${name}` : `Credit from ${name}`
+						: entry.isPayer ? `Paid for ${name}` : `Paid by ${name}`;
 					const settlement = entry.isPayer ? `Sent to ${name}` : `Received from ${name}`;
 
 					return (
@@ -230,6 +234,7 @@ export function BalanceBreakdownDialog({ directDebts, positions, matches }: Bala
 					</summary>
 					<ul className="mt-2 list-disc space-y-1 pl-5">
 						<li>Paying for someone adds to your balance and subtracts from theirs. Your own share is skipped.</li>
+						<li>Negative expenses (refunds, discounts) work in reverse: they reduce what each person owes the payer.</li>
 						<li>Split sorts debts and credits largest first. Each payment covers the smaller amount. When a balance reaches zero, Split moves to the next person on that list.</li>
 					</ul>
 				</details>

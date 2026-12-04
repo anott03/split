@@ -69,7 +69,10 @@ const formSchema = Schema.Struct({
 		Schema.isMinLength(1, { message: "Amount is required" }),
 		Schema.makeFilter((v) => {
 			const cents = parseDollarsToCents(v);
-			return (cents !== null && cents > 0) || "Enter a positive dollar amount";
+			return (
+				(cents !== null && cents !== 0) ||
+				"Enter a non-zero dollar amount (negative for refunds)"
+			);
 		}),
 	),
 	transactionDate: Schema.Date.annotate({
@@ -93,12 +96,20 @@ const formSchema = Schema.Struct({
 
 		if (value.mode !== "manual") return undefined;
 
+		// Refunds use negative totals; every share (and tax/tip) must carry the
+		// same sign so a refund can only reduce what people owe the payer.
+		const sign = Math.sign(totalCents);
+		const sameSign = sign < 0 ? "negative" : "positive";
+
 		let sum = 0;
 		if (value.includeTaxTip) {
 			for (const field of ["tax", "tip"] as const) {
 				const cents = parseOptionalCents(value[field]);
-				if (cents === null || cents < 0) {
-					return { path: [field], issue: "Enter a non-negative amount" };
+				if (cents === null || cents * sign < 0) {
+					return {
+						path: [field],
+						issue: `Enter a ${sameSign} amount or leave blank`,
+					};
 				}
 				sum += cents;
 			}
@@ -107,10 +118,10 @@ const formSchema = Schema.Struct({
 		for (const userId of value.participantIds) {
 			const raw = value.manualSplits[userId] ?? "";
 			const cents = parseDollarsToCents(raw);
-			if (cents === null || cents <= 0) {
+			if (cents === null || Math.sign(cents) !== sign) {
 				return {
 					path: ["manualSplits", userId],
-					issue: "Enter a positive amount",
+					issue: `Enter a ${sameSign} amount`,
 				};
 			}
 			sum += cents;
@@ -127,6 +138,12 @@ const formSchema = Schema.Struct({
 
 function parseOptionalCents(value: string): number | null {
 	return value.trim() === "" ? 0 : parseDollarsToCents(value);
+}
+
+// Preview only counts values whose sign matches the total; anything else is
+// flagged by the form schema and contributes nothing to the running total.
+function centsMatchingSign(cents: number | null, sign: number): number {
+	return cents !== null && Math.sign(cents) === sign ? cents : 0;
 }
 
 const formStandardSchema = Schema.toStandardSchemaV1(formSchema);
@@ -292,6 +309,7 @@ function ExpenseDialog({
 	const tip = useWatch({ control, name: "tip" });
 
 	const totalCents = parseDollarsToCents(amount ?? "") ?? 0;
+	const totalSign = Math.sign(totalCents);
 	const dialogTitle = isEditing ? "edit expense" : "new expense";
 
 	// Compute equal split for participants (deterministic by sort of user IDs
@@ -338,21 +356,27 @@ function ExpenseDialog({
 
 	const taxTipActive = mode === "manual" && includeTaxTip;
 	const extrasCents = taxTipActive
-		? Math.max(parseOptionalCents(tax ?? "") ?? 0, 0) +
-			Math.max(parseOptionalCents(tip ?? "") ?? 0, 0)
+		? centsMatchingSign(parseOptionalCents(tax ?? ""), totalSign) +
+			centsMatchingSign(parseOptionalCents(tip ?? ""), totalSign)
 		: 0;
 
 	const manualSplitMap = useMemo(() => {
 		const subtotals = participantIds.map((id) =>
-			Math.max(parseDollarsToCents(manualSplits?.[id] ?? "") ?? 0, 0),
+			centsMatchingSign(
+				parseDollarsToCents(manualSplits?.[id] ?? ""),
+				totalSign,
+			),
 		);
-		const extras = distributeProportionally(extrasCents, subtotals);
+		const extras = distributeProportionally(
+			extrasCents,
+			subtotals.map(Math.abs),
+		);
 		const map: Record<string, number> = {};
 		participantIds.forEach((id, idx) => {
 			map[id] = (subtotals[idx] ?? 0) + (extras[idx] ?? 0);
 		});
 		return map;
-	}, [participantIds, manualSplits, extrasCents]);
+	}, [participantIds, manualSplits, extrasCents, totalSign]);
 
 	const splitMap = mode === "equal" ? equalSplitMap : manualSplitMap;
 	const runningSumCents = participantIds.reduce(
@@ -360,11 +384,11 @@ function ExpenseDialog({
 		0,
 	);
 
-	const sumMatches = runningSumCents === totalCents && totalCents > 0;
+	const sumMatches = runningSumCents === totalCents && totalCents !== 0;
 
 	async function onSubmit(values: FormValues) {
 		const amountCents = parseDollarsToCents(values.amount);
-		if (amountCents === null || amountCents <= 0) {
+		if (amountCents === null || amountCents === 0) {
 			toast.error("Invalid amount");
 			return;
 		}
@@ -455,7 +479,11 @@ function ExpenseDialog({
 							<p className="text-xs text-destructive">
 								{errors.amount.message}
 							</p>
-						) : null}
+						) : (
+							<p className="text-xs text-muted-foreground">
+								Use a negative amount for refunds or discounts.
+							</p>
+						)}
 					</div>
 
 					<div className="flex flex-col gap-1.5">
