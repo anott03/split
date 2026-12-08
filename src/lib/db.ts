@@ -1,15 +1,7 @@
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { Data, Effect } from "effect";
 import * as schema from "@/lib/schema";
-
-// `wrangler.jsonc` declares a D1 binding called `DB`. Run `pnpm cf-typegen`
-// to regenerate `cloudflare-env.d.ts` so `CloudflareEnv` picks it up; this
-// augmentation makes the binding known to TS until that happens.
-declare global {
-	interface CloudflareEnv {
-		DB: D1Database;
-	}
-}
 
 type Database = DrizzleD1Database<typeof schema>;
 
@@ -22,10 +14,6 @@ function getDb(): Database {
 	return cached;
 }
 
-// better-auth's drizzleAdapter expects a Drizzle instance synchronously at
-// import time, but D1 bindings are only available inside a request scope on
-// Cloudflare Workers. Proxy method/property access so the underlying Drizzle
-// instance is constructed lazily on first use.
 export const db = new Proxy({} as Database, {
 	get(_target, prop, receiver) {
 		const target = getDb();
@@ -33,3 +21,27 @@ export const db = new Proxy({} as Database, {
 		return typeof value === "function" ? value.bind(target) : value;
 	},
 });
+
+export class DatabaseError extends Data.TaggedError("DatabaseError")<{
+	readonly operation: string;
+	readonly cause: unknown;
+}> {}
+
+/**
+ * Runs a D1 query as an Effect inside a client span named after `operation`
+ * (e.g. `D1 insertExpense`).
+ */
+export const query = <A>(operation: string, run: () => Promise<A>) =>
+	Effect.tryPromise({
+		try: run,
+		catch: (cause) => new DatabaseError({ operation, cause }),
+	}).pipe(
+		Effect.withSpan(`D1 ${operation}`, {
+			kind: "client",
+			attributes: {
+				"db.system.name": "sqlite",
+				"db.namespace": "DB",
+				"db.operation.name": operation,
+			},
+		}),
+	);

@@ -9,11 +9,11 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import { Controller, useForm, useWatch } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
 import { format } from "date-fns";
 import { CalendarIcon, Pencil, Plus } from "lucide-react";
 import { toast } from "sonner";
-import { z } from "zod";
+import { Schema } from "effect";
 
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
@@ -47,9 +47,11 @@ import {
 	createExpenseAction,
 	updateExpenseAction,
 } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import type { ExpenseRow, UserSummary } from "@/lib/expenses";
 import {
 	distributeEqually,
+	distributeProportionally,
 	formatCents,
 	parseDollarsToCents,
 } from "@/lib/format";
@@ -58,62 +60,95 @@ import { cn } from "@/lib/utils";
 // Client-side form schema. The participants field is the source of truth
 // for who is included in the split; the manualSplits map carries the
 // user-entered cent values only when mode === "manual".
-const formSchema = z
-	.object({
-		description: z.string().trim().min(1, "Description is required").max(200),
-		amount: z
-			.string()
-			.min(1, "Amount is required")
-			.refine(
-				(v) => {
-					const cents = parseDollarsToCents(v);
-					return cents !== null && cents > 0;
-				},
-				{ message: "Enter a positive dollar amount" },
-			),
-		transactionDate: z
-			.date()
-			.refine((date) => !Number.isNaN(date.getTime()), {
-				message: "Select a valid transaction date",
-			}),
-		paidByUserId: z.string().min(1, "Select who paid"),
-		participantIds: z
-			.array(z.string())
-			.min(1, "Select at least one participant"),
-		mode: z.enum(["equal", "manual"]),
-		manualSplits: z.record(z.string(), z.string()),
-	})
-	.superRefine((value, ctx) => {
+const formSchema = Schema.Struct({
+	description: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Description is required" }),
+		Schema.isMaxLength(200),
+	),
+	amount: Schema.String.check(
+		Schema.isMinLength(1, { message: "Amount is required" }),
+		Schema.makeFilter((v) => {
+			const cents = parseDollarsToCents(v);
+			return (
+				(cents !== null && cents !== 0) ||
+				"Enter a non-zero dollar amount (negative for refunds)"
+			);
+		}),
+	),
+	transactionDate: Schema.Date.annotate({
+		message: "Select a valid transaction date",
+	}),
+	paidByUserId: Schema.String.check(
+		Schema.isMinLength(1, { message: "Select who paid" }),
+	),
+	participantIds: Schema.mutable(Schema.Array(Schema.String)).check(
+		Schema.isMinLength(1, { message: "Select at least one participant" }),
+	),
+	mode: Schema.Literals(["equal", "manual"]),
+	manualSplits: Schema.Record(Schema.String, Schema.String),
+	includeTaxTip: Schema.Boolean,
+	tax: Schema.String,
+	tip: Schema.String,
+}).check(
+	Schema.makeFilter((value) => {
 		const totalCents = parseDollarsToCents(value.amount);
-		if (totalCents === null) return;
+		if (totalCents === null) return undefined;
 
-		if (value.mode !== "manual") return;
+		if (value.mode !== "manual") return undefined;
 
-		// Validate each manual entry parses and is positive.
+		// Refunds use negative totals; every share (and tax/tip) must carry the
+		// same sign so a refund can only reduce what people owe the payer.
+		const sign = Math.sign(totalCents);
+		const sameSign = sign < 0 ? "negative" : "positive";
+
 		let sum = 0;
+		if (value.includeTaxTip) {
+			for (const field of ["tax", "tip"] as const) {
+				const cents = parseOptionalCents(value[field]);
+				if (cents === null || cents * sign < 0) {
+					return {
+						path: [field],
+						issue: `Enter a ${sameSign} amount or leave blank`,
+					};
+				}
+				sum += cents;
+			}
+		}
+
 		for (const userId of value.participantIds) {
 			const raw = value.manualSplits[userId] ?? "";
 			const cents = parseDollarsToCents(raw);
-			if (cents === null || cents <= 0) {
-				ctx.addIssue({
-					code: "custom",
+			if (cents === null || Math.sign(cents) !== sign) {
+				return {
 					path: ["manualSplits", userId],
-					message: "Enter a positive amount",
-				});
-				return;
+					issue: `Enter a ${sameSign} amount`,
+				};
 			}
 			sum += cents;
 		}
 		if (sum !== totalCents) {
-			ctx.addIssue({
-				code: "custom",
+			return {
 				path: ["manualSplits"],
-				message: `Splits sum to ${formatCents(sum)} but total is ${formatCents(totalCents)}`,
-			});
+				issue: `Splits sum to ${formatCents(sum)} but total is ${formatCents(totalCents)}`,
+			};
 		}
-	});
+		return undefined;
+	}),
+);
 
-type FormValues = z.infer<typeof formSchema>;
+function parseOptionalCents(value: string): number | null {
+	return value.trim() === "" ? 0 : parseDollarsToCents(value);
+}
+
+// Preview only counts values whose sign matches the total; anything else is
+// flagged by the form schema and contributes nothing to the running total.
+function centsMatchingSign(cents: number | null, sign: number): number {
+	return cents !== null && Math.sign(cents) === sign ? cents : 0;
+}
+
+const formStandardSchema = Schema.toStandardSchemaV1(formSchema);
+
+type FormValues = typeof formSchema.Type;
 
 type Props = {
 	users: UserSummary[];
@@ -230,6 +265,9 @@ function ExpenseDialog({
 						dollarsFromCents(split.amountCents),
 					]),
 				),
+				includeTaxTip: false,
+				tax: "",
+				tip: "",
 			};
 		}
 
@@ -241,11 +279,14 @@ function ExpenseDialog({
 			participantIds: [],
 			mode: "equal",
 			manualSplits: {},
+			includeTaxTip: false,
+			tax: "",
+			tip: "",
 		};
 	}
 
 	const form = useForm<FormValues>({
-		resolver: zodResolver(formSchema),
+		resolver: standardSchemaResolver(formStandardSchema),
 		defaultValues: getDefaultValues(),
 		mode: "onChange",
 	});
@@ -263,8 +304,12 @@ function ExpenseDialog({
 	const participantIds = useWatch({ control, name: "participantIds" });
 	const mode = useWatch({ control, name: "mode" });
 	const manualSplits = useWatch({ control, name: "manualSplits" });
+	const includeTaxTip = useWatch({ control, name: "includeTaxTip" });
+	const tax = useWatch({ control, name: "tax" });
+	const tip = useWatch({ control, name: "tip" });
 
 	const totalCents = parseDollarsToCents(amount ?? "") ?? 0;
+	const totalSign = Math.sign(totalCents);
 	const dialogTitle = isEditing ? "edit expense" : "new expense";
 
 	// Compute equal split for participants (deterministic by sort of user IDs
@@ -309,35 +354,49 @@ function ExpenseDialog({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [mode, participantIds, equalSplitMap]);
 
-	const runningSumCents = useMemo(() => {
-		if (mode === "equal") {
-			return Object.values(equalSplitMap).reduce((a, b) => a + b, 0);
-		}
-		return participantIds.reduce((acc, id) => {
-			const cents = parseDollarsToCents(manualSplits?.[id] ?? "");
-			return acc + (cents ?? 0);
-		}, 0);
-	}, [mode, equalSplitMap, manualSplits, participantIds]);
+	const taxTipActive = mode === "manual" && includeTaxTip;
+	const extrasCents = taxTipActive
+		? centsMatchingSign(parseOptionalCents(tax ?? ""), totalSign) +
+			centsMatchingSign(parseOptionalCents(tip ?? ""), totalSign)
+		: 0;
 
-	const sumMatches = runningSumCents === totalCents && totalCents > 0;
+	const manualSplitMap = useMemo(() => {
+		const subtotals = participantIds.map((id) =>
+			centsMatchingSign(
+				parseDollarsToCents(manualSplits?.[id] ?? ""),
+				totalSign,
+			),
+		);
+		const extras = distributeProportionally(
+			extrasCents,
+			subtotals.map(Math.abs),
+		);
+		const map: Record<string, number> = {};
+		participantIds.forEach((id, idx) => {
+			map[id] = (subtotals[idx] ?? 0) + (extras[idx] ?? 0);
+		});
+		return map;
+	}, [participantIds, manualSplits, extrasCents, totalSign]);
+
+	const splitMap = mode === "equal" ? equalSplitMap : manualSplitMap;
+	const runningSumCents = participantIds.reduce(
+		(acc, id) => acc + (splitMap[id] ?? 0),
+		0,
+	);
+
+	const sumMatches = runningSumCents === totalCents && totalCents !== 0;
 
 	async function onSubmit(values: FormValues) {
 		const amountCents = parseDollarsToCents(values.amount);
-		if (amountCents === null || amountCents <= 0) {
+		if (amountCents === null || amountCents === 0) {
 			toast.error("Invalid amount");
 			return;
 		}
 
-		const splits =
-			values.mode === "equal"
-				? values.participantIds.map((userId) => ({
-						userId,
-						amountCents: equalSplitMap[userId] ?? 0,
-					}))
-				: values.participantIds.map((userId) => ({
-						userId,
-						amountCents: parseDollarsToCents(values.manualSplits[userId] ?? "") ?? 0,
-					}));
+		const splits = values.participantIds.map((userId) => ({
+			userId,
+			amountCents: splitMap[userId] ?? 0,
+		}));
 
 		const payload = {
 			groupId,
@@ -347,9 +406,11 @@ function ExpenseDialog({
 			paidByUserId: values.paidByUserId,
 			splits,
 		};
-		const result = isEditing
-			? await updateExpenseAction({ id: expense.id, ...payload })
-			: await createExpenseAction(payload);
+		const result = await runAction(() =>
+			isEditing
+				? updateExpenseAction({ id: expense.id, ...payload })
+				: createExpenseAction(payload),
+		);
 
 		if (!result.ok) {
 			toast.error(result.error);
@@ -418,7 +479,11 @@ function ExpenseDialog({
 							<p className="text-xs text-destructive">
 								{errors.amount.message}
 							</p>
-						) : null}
+						) : (
+							<p className="text-xs text-muted-foreground">
+								Use a negative amount for refunds or discounts.
+							</p>
+						)}
 					</div>
 
 					<div className="flex flex-col gap-1.5">
@@ -563,6 +628,12 @@ function ExpenseDialog({
 													{formatCents(equalSplitMap[id] ?? 0)}
 												</span>
 											) : (
+												<div className="flex items-center gap-2">
+												{taxTipActive ? (
+													<span className="font-mono text-xs tabular-nums text-muted-foreground">
+														{formatCents(manualSplitMap[id] ?? 0)}
+													</span>
+												) : null}
 												<div className="relative w-28">
 													<span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground text-xs">
 														$
@@ -580,10 +651,61 @@ function ExpenseDialog({
 														}
 													/>
 												</div>
+												</div>
 											)}
 										</div>
 									);
 								})}
+
+								{mode === "manual" ? (
+									<div className="mt-1 flex flex-col gap-1.5 border-t border-border/60 pt-2">
+										<Controller
+											control={control}
+											name="includeTaxTip"
+											render={({ field }) => (
+												<label className="flex items-center gap-2 text-xs">
+													<Checkbox
+														checked={field.value}
+														onCheckedChange={(checked) => {
+															field.onChange(checked);
+															void form.trigger();
+														}}
+													/>
+													<span>split tax + tip proportionally</span>
+												</label>
+											)}
+										/>
+										{includeTaxTip ? (
+											<>
+												<p className="text-xs text-muted-foreground">
+													Enter each person's pre-tax subtotal above.
+												</p>
+												{(["tax", "tip"] as const).map((field) => (
+													<div
+														key={field}
+														className="flex items-center justify-between gap-2 text-sm"
+													>
+														<span className="text-muted-foreground">{field}</span>
+														<div className="relative w-28">
+															<span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground text-xs">
+																$
+															</span>
+															<Input
+																inputMode="decimal"
+																placeholder="0.00"
+																className="pl-5 h-7 text-right"
+																aria-invalid={!!errors[field]}
+																{...register(field, {
+																	onChange: () => void form.trigger(),
+																})}
+															/>
+														</div>
+													</div>
+												))}
+											</>
+										) : null}
+									</div>
+								) : null}
 
 								<div className="mt-1 flex items-center justify-between border-t border-border/60 pt-2 text-xs">
 									<span className="text-muted-foreground">running total</span>

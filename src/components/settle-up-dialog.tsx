@@ -3,9 +3,9 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Controller, useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
 import { toast } from "sonner";
-import { z } from "zod";
+import { Schema } from "effect";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -27,30 +27,35 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { createSettlementAction } from "@/lib/expenses-actions";
+import { runAction } from "@/lib/run-action";
 import type { UserSummary } from "@/lib/expenses";
 import { parseDollarsToCents } from "@/lib/format";
 
-const formSchema = z
-	.object({
-		fromUserId: z.string().min(1, "Select who is paying"),
-		toUserId: z.string().min(1, "Select who is being paid"),
-		amount: z
-			.string()
-			.min(1, "Amount is required")
-			.refine(
-				(v) => {
-					const cents = parseDollarsToCents(v);
-					return cents !== null && cents > 0;
-				},
-				{ message: "Enter a positive dollar amount" },
-			),
-	})
-	.refine((v) => v.fromUserId !== v.toUserId, {
-		message: "From and to must be different users",
-		path: ["toUserId"],
-	});
+const formSchema = Schema.Struct({
+	fromUserId: Schema.String.check(
+		Schema.isMinLength(1, { message: "Select who is paying" }),
+	),
+	toUserId: Schema.String.check(
+		Schema.isMinLength(1, { message: "Select who is being paid" }),
+	),
+	amount: Schema.String.check(
+		Schema.isMinLength(1, { message: "Amount is required" }),
+		Schema.makeFilter((v) => {
+			const cents = parseDollarsToCents(v);
+			return (cents !== null && cents > 0) || "Enter a positive dollar amount";
+		}),
+	),
+}).check(
+	Schema.makeFilter((v) =>
+		v.fromUserId !== v.toUserId
+			? undefined
+			: { path: ["toUserId"], issue: "From and to must be different users" },
+	),
+);
 
-type FormValues = z.infer<typeof formSchema>;
+const formStandardSchema = Schema.toStandardSchemaV1(formSchema);
+
+type FormValues = typeof formSchema.Type;
 
 export type SettleUpPrefill = {
 	fromUserId?: string;
@@ -82,7 +87,7 @@ export function SettleUpDialog({
 		reset,
 		formState: { errors, isSubmitting },
 	} = useForm<FormValues>({
-		resolver: zodResolver(formSchema),
+		resolver: standardSchemaResolver(formStandardSchema),
 		defaultValues: {
 			fromUserId: prefill?.fromUserId ?? "",
 			toUserId: prefill?.toUserId ?? "",
@@ -109,12 +114,14 @@ export function SettleUpDialog({
 			return;
 		}
 
-		const result = await createSettlementAction({
-			groupId,
-			fromUserId: values.fromUserId,
-			toUserId: values.toUserId,
-			amountCents,
-		});
+		const result = await runAction(() =>
+			createSettlementAction({
+				groupId,
+				fromUserId: values.fromUserId,
+				toUserId: values.toUserId,
+				amountCents,
+			}),
+		);
 
 		if (!result.ok) {
 			toast.error(result.error);

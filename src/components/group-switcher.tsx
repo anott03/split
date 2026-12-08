@@ -12,6 +12,7 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { setActiveGroupAction } from "@/lib/groups-actions";
+import { runAction } from "@/lib/run-action";
 import type { GroupSummary } from "@/lib/groups";
 
 type Props = {
@@ -28,7 +29,9 @@ export function GroupSwitcher({ groups, activeGroupId }: Props) {
 	function handleChange(next: string) {
 		if (next === activeGroupId) return;
 		startTransition(async () => {
-			const result = await setActiveGroupAction({ groupId: next });
+			const result = await runAction(() =>
+				setActiveGroupAction({ groupId: next }),
+			);
 			if (!result.ok) {
 				toast.error(result.error);
 				return;
