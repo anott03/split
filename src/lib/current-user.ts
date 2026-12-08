@@ -121,6 +121,21 @@ const findUserByEmail = Effect.fn("auth.findUserByEmail")(function* (
 	return found;
 });
 
+/**
+ * The signed-in user's existing account, if any. Read-only: never provisions
+ * accounts or resolves pending email claims, so it is safe for GET routes.
+ */
+export const getExistingSignedInUser = Effect.fn("auth.getExistingSignedInUser")(
+	function* () {
+		const email = yield* resolveSignedInEmail;
+		const existing = email ? yield* findUserByEmail(email) : undefined;
+		if (existing) {
+			yield* Effect.annotateCurrentSpan("enduser.id", existing.id);
+		}
+		return existing;
+	},
+);
+
 export const findPendingEmailOwner = Effect.fn("auth.findPendingEmailOwner")(
 	function* (email: string) {
 		const [row] = yield* query("findPendingEmailOwner", () =>

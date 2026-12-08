@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Settings, UserCheck, UserMinus, UserPlus } from "lucide-react";
+import { Download, Settings, UserCheck, UserMinus, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { runAction } from "@/lib/run-action";
 
@@ -146,16 +146,16 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 		<Dialog open={open} onOpenChange={setOpen}>
 			<DialogTrigger
 				render={
-					<Button variant="outline" size="sm" aria-label="manage members">
+					<Button variant="outline" size="sm" aria-label="Group settings">
 						<Settings />
 					</Button>
 				}
 			/>
 			<DialogContent className="sm:max-w-md">
 				<DialogHeader>
-					<DialogTitle>{group.name} — members</DialogTitle>
+					<DialogTitle>{group.name} — settings</DialogTitle>
 					<DialogDescription>
-						Anyone in the group can add or remove members.
+						Manage members or export this group’s transactions.
 					</DialogDescription>
 				</DialogHeader>
 
@@ -306,6 +306,14 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 				</form>
 
 				<DialogFooter>
+					<Button
+						variant="outline"
+						nativeButton={false}
+						render={<a href={`/api/groups/${encodeURIComponent(group.id)}/export`} download />}
+					>
+						<Download aria-hidden="true" />
+						Export CSV
+					</Button>
 					<DialogClose render={<Button variant="outline" />}>
 						done
 					</DialogClose>

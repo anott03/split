@@ -44,5 +44,6 @@
 ## App Conventions
 - Group selection is stored in the `split.active_group` HTTP-only cookie; use helpers in `src/lib/groups.ts` instead of duplicating cookie logic.
 - People not on Split yet are placeholder `user` rows with `placeholder_group_id` set (scoped to one group, synthetic `@split.invalid` email). `listAllUsers()` excludes them. `assignPlaceholderAction` merges a placeholder's splits and payments into a real user, adds that user to the group, and deletes the placeholder.
+- `GET /api/groups/[groupId]/export` (`src/app/api/groups/[groupId]/export/route.ts`, query in `src/lib/group-export.ts`) streams a group's transactions as CSV. It authenticates with the read-only `getExistingSignedInUser()` (never provisions accounts) and enforces membership inside the export query, so non-members get 404. Route handlers run their Effect through `runEffect()` inside a `server` span, like the page.
 - Expenses and settlements share the `expense` table; settlements are rows with `kind === "settlement"` plus a single split row.
 - UI uses shadcn/base-nova aliases from `components.json` (`@/components`, `@/components/ui`, `@/lib`, `@/hooks`) and Tailwind v4 imports in `src/app/globals.css`.
