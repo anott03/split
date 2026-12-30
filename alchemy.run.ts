@@ -5,6 +5,7 @@ import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import type { GroupLedger } from "./src/do/worker";
 
 const WORKER_NAME = "split";
 const DOMAIN = "split.twdl.us";
@@ -25,6 +26,12 @@ const previewResources = {
 	databaseId: "8915adb9-f25c-4fa2-b2be-e9e3cc3af2c7",
 	flagshipAppId: "9d30902d-9bb8-4983-8ef7-1bf0259019a3",
 };
+
+// Local-only D1 database for `dev_*` stages. Prod/preview databases are
+// always looked up (never managed) so Alchemy can't touch production data.
+const LocalDB = Cloudflare.D1.Database("LocalDB", {
+	migrations: "./drizzle",
+});
 
 /**
  * Parses `OTEL_EXPORTER_OTLP_HEADERS` (`key1=value1,key2=value2`, values
@@ -107,11 +114,16 @@ const Observability = OtelDestinations.pipe(
 	})),
 );
 
-const bindings = (resources: {
-	databaseId: string;
-	flagshipAppId: string;
-}) => ({
-	DB: Cloudflare.D1.Database.lookup({ databaseId: resources.databaseId }),
+const bindings = (
+	resources: {
+		databaseId: string;
+		flagshipAppId: string;
+	},
+	dbOverride?: ReturnType<typeof Cloudflare.D1.Database.lookup>,
+) => ({
+	DB:
+		dbOverride ??
+		Cloudflare.D1.Database.lookup({ databaseId: resources.databaseId }),
 	FLAGS: Cloudflare.Flagship.App.lookup({ appId: resources.flagshipAppId }),
 	IMAGES: Cloudflare.Images.Images("IMAGES"),
 	ACCESS_TEAM_DOMAIN: Config.String("ACCESS_TEAM_DOMAIN"),
@@ -156,14 +168,73 @@ const PublicAssetsApplication = Cloudflare.Access.Application("PublicAssets", {
 	policies: [{ decision: "bypass", include: ["everyone"] }],
 });
 
-export const Website = Cloudflare.Website.Nextjs(
-	"Website",
+export const GroupDoWorker = Cloudflare.Worker(
+	"GroupDoWorker",
 	Effect.gen(function* () {
 		const { stage } = yield* Stack;
 		if (stage === "prod") {
 			return {
+				name: `${WORKER_NAME}-group-do`,
+				main: "./src/do/worker.ts",
+				compatibility,
+				observability: yield* Observability,
+				workersDev: { enabled: false, previewsEnabled: false },
+				env: {
+					DB: Cloudflare.D1.Database.lookup({
+						databaseId: prodResources.databaseId,
+					}),
+					GROUP_LEDGER: Cloudflare.DurableObject<GroupLedger>("GroupLedger"),
+				},
+			};
+		}
+		if (stage === "preview") {
+			return {
+				name: `${WORKER_NAME}-group-do-preview`,
+				main: "./src/do/worker.ts",
+				compatibility,
+				observability: yield* Observability,
+				workersDev: { enabled: false, previewsEnabled: false },
+				env: {
+					DB: Cloudflare.D1.Database.lookup({
+						databaseId: previewResources.databaseId,
+					}),
+					GROUP_LEDGER: Cloudflare.DurableObject<GroupLedger>("GroupLedger"),
+				},
+			};
+		}
+		if (stage.startsWith("dev_")) {
+			const localDb = yield* LocalDB;
+			return {
+				main: "./src/do/worker.ts",
+				compatibility,
+				env: {
+					DB: localDb,
+					GROUP_LEDGER: Cloudflare.DurableObject<GroupLedger>("GroupLedger"),
+				},
+			};
+		}
+		return yield* Effect.die(
+			new Error(
+				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+			),
+		);
+	}),
+);
+
+export type GroupDoWorkerEnv = Cloudflare.InferEnv<typeof GroupDoWorker>;
+
+export const Website = Cloudflare.Website.Nextjs(
+	"Website",
+	Effect.gen(function* () {
+		const { stage } = yield* Stack;
+		const groupDo = yield* GroupDoWorker;
+		const groupLedger = Cloudflare.DurableObject<GroupLedger>("GroupLedger", {
+			scriptName: groupDo.workerName,
+		});
+		if (stage === "prod") {
+			return {
 				name: WORKER_NAME,
-				env: bindings(prodResources),
+				env: { ...bindings(prodResources), GROUP_LEDGER: groupLedger },
 				compatibility,
 				observability: yield* Observability,
 				domain: { name: DOMAIN, zoneName: "twdl.us" },
@@ -172,15 +243,19 @@ export const Website = Cloudflare.Website.Nextjs(
 		}
 		if (stage === "preview") {
 			return {
-				env: bindings(previewResources),
+				env: { ...bindings(previewResources), GROUP_LEDGER: groupLedger },
 				compatibility,
 				observability: yield* Observability,
 				preview: { of: WORKER_NAME },
 			};
 		}
 		if (stage.startsWith("dev_")) {
+			const localDb = yield* LocalDB;
 			return {
-				env: bindings(previewResources),
+				env: {
+					...bindings(previewResources, localDb),
+					GROUP_LEDGER: groupLedger,
+				},
 				compatibility,
 				dev: { mode: "hmr" as const, port: DEV_PORT },
 			};
