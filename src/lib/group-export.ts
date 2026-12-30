@@ -1,56 +1,129 @@
-import { and, asc, desc, eq } from "drizzle-orm";
-import { alias } from "drizzle-orm/sqlite-core";
-import { Effect } from "effect";
+import { inArray } from "drizzle-orm";
+import { Data, Effect } from "effect";
+import type { DoErrorCode, GroupExportWire } from "@/do/types";
 import { db, query } from "@/lib/db";
-import { expense, expenseSplit, group, groupMember, user } from "@/lib/schema";
+import { callGroupDoRaw } from "@/lib/group-do";
+import { buildNameMap } from "@/lib/history";
+import { user } from "@/lib/schema";
 
-function selectGroupExport(groupId: string, userId: string) {
-	const payer = alias(user, "payer");
-	const participant = alias(user, "participant");
+export type GroupExportRow = {
+	id: string | null;
+	kind: "expense" | "settlement" | null;
+	createdAt: Date | null;
+	description: string | null;
+	amountCents: number | null;
+	payerId: string | null;
+	payerName: string | null;
+	participantId: string | null;
+	participantName: string | null;
+	splitCents: number | null;
+};
 
-	// Require membership in the same query that reads the data. Left joins
-	// preserve empty groups and transactions that have no remaining splits.
-	return db
-		.select({
-			groupName: group.name,
-			id: expense.id,
-			kind: expense.kind,
-			createdAt: expense.createdAt,
-			description: expense.description,
-			amountCents: expense.amountCents,
-			payerId: expense.paidByUserId,
-			payerName: payer.name,
-			participantId: expenseSplit.userId,
-			participantName: participant.name,
-			splitCents: expenseSplit.amountCents,
-		})
-		.from(group)
-		.innerJoin(groupMember, and(
-			eq(groupMember.groupId, group.id),
-			eq(groupMember.userId, userId),
-		))
-		.leftJoin(expense, eq(expense.groupId, group.id))
-		.leftJoin(payer, eq(payer.id, expense.paidByUserId))
-		.leftJoin(expenseSplit, eq(expenseSplit.expenseId, expense.id))
-		.leftJoin(participant, eq(participant.id, expenseSplit.userId))
-		.where(eq(group.id, groupId))
-		.orderBy(desc(expense.createdAt), asc(expense.id), asc(expenseSplit.userId));
+export type GroupExportResult = {
+	groupName: string;
+	rows: GroupExportRow[];
+};
+
+export class GroupExportError extends Data.TaggedError("GroupExportError")<{
+	readonly groupId: string;
+	readonly code: DoErrorCode;
+	readonly message: string;
+}> {}
+
+function compareStrings(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export type GroupExportRow = Awaited<ReturnType<typeof selectGroupExport>>[number];
-
 /**
- * All transactions and splits for `groupId`, or no rows when the group
+ * All transactions and splits for `groupId`, or `null` when the group
  * doesn't exist or `userId` isn't a member.
  */
 export const loadGroupExport = Effect.fn("groups.loadGroupExport")(function* (
 	groupId: string,
 	userId: string,
 ) {
-	const rows: GroupExportRow[] = yield* query("loadGroupExport", () =>
-		selectGroupExport(groupId, userId),
+	const result = yield* callGroupDoRaw<GroupExportWire>(
+		"getExportData",
+		groupId,
+		(stub) =>
+			stub.getExportData({
+				groupId,
+				actorUserId: userId,
+			}),
 	);
-	return rows;
+
+	if (!result.ok) {
+		if (result.code === "NOT_MEMBER" || result.code === "NOT_FOUND") {
+			return null;
+		}
+		return yield* Effect.fail(
+			new GroupExportError({
+				groupId,
+				code: result.code,
+				message: result.error,
+			}),
+		);
+	}
+
+	const referencedIds = result.data.referencedRealUserIds;
+	const realUsers =
+		referencedIds.length > 0
+			? yield* query("selectExportUserNames", () =>
+					db
+						.select({ id: user.id, name: user.name })
+						.from(user)
+						.where(inArray(user.id, referencedIds)),
+				)
+			: [];
+	const nameById = buildNameMap(realUsers, result.data.placeholders);
+	const nameFor = (id: string) => nameById.get(id) ?? "Unknown user";
+
+	const expenses = [...result.data.expenses].sort(
+		(a, b) => b.createdAt - a.createdAt || compareStrings(a.id, b.id),
+	);
+	const rows: GroupExportRow[] = [];
+	for (const expense of expenses) {
+		const createdAt = new Date(expense.createdAt);
+		const payerId = expense.paidById;
+		const payerName = nameFor(payerId);
+		const splits = [...expense.splits].sort((a, b) =>
+			compareStrings(a.participantId, b.participantId),
+		);
+		if (splits.length === 0) {
+			rows.push({
+				id: expense.id,
+				kind: expense.kind,
+				createdAt,
+				description: expense.description,
+				amountCents: expense.amountCents,
+				payerId,
+				payerName,
+				participantId: null,
+				participantName: null,
+				splitCents: null,
+			});
+			continue;
+		}
+		for (const split of splits) {
+			rows.push({
+				id: expense.id,
+				kind: expense.kind,
+				createdAt,
+				description: expense.description,
+				amountCents: expense.amountCents,
+				payerId,
+				payerName,
+				participantId: split.participantId,
+				participantName: nameFor(split.participantId),
+				splitCents: split.amountCents,
+			});
+		}
+	}
+
+	return {
+		groupName: result.data.groupName,
+		rows,
+	} satisfies GroupExportResult;
 });
 
 // Quoting handles delimiters and newlines; the apostrophe prevents
