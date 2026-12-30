@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/select";
 import { createSettlementAction } from "@/lib/expenses-actions";
 import { runAction } from "@/lib/run-action";
+import { showUndoToast } from "@/lib/undo-toast";
 import type { UserSummary } from "@/lib/expenses";
 import { parseDollarsToCents } from "@/lib/format";
 
@@ -128,7 +129,12 @@ export function SettleUpDialog({
 			return;
 		}
 
-		toast.success("Settlement recorded");
+		showUndoToast({
+			message: "Settlement recorded",
+			groupId,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		onOpenChange(false);
 		router.refresh();
 	}

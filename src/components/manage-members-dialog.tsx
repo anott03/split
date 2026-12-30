@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Download, Settings, UserCheck, UserMinus, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { runAction } from "@/lib/run-action";
+import { showUndoToast } from "@/lib/undo-toast";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -42,6 +43,14 @@ type Props = {
 	allUsers: UserSummary[];
 };
 
+function extractHistoryEntryId(data: unknown): string | undefined {
+	if (!data || typeof data !== "object" || !("historyEntryId" in data)) {
+		return undefined;
+	}
+	const value = (data as { historyEntryId?: unknown }).historyEntryId;
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 export function ManageMembersDialog({ group, members, allUsers }: Props) {
 	const router = useRouter();
 	const [open, setOpen] = useState(false);
@@ -69,7 +78,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Member added");
+		showUndoToast({
+			message: "Member added",
+			groupId: group.id,
+			historyEntryId: extractHistoryEntryId(result.data),
+			onUndone: () => router.refresh(),
+		});
 		setSelectedToAdd("");
 		router.refresh();
 	}
@@ -87,7 +101,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success(`${name} added`);
+		showUndoToast({
+			message: `${name} added`,
+			groupId: group.id,
+			historyEntryId: extractHistoryEntryId(result.data),
+			onUndone: () => router.refresh(),
+		});
 		setPlaceholderName("");
 		router.refresh();
 	}
@@ -107,7 +126,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Transactions assigned");
+		showUndoToast({
+			message: "Transactions assigned",
+			groupId: group.id,
+			historyEntryId: extractHistoryEntryId(result.data),
+			onUndone: () => router.refresh(),
+		});
 		setAssigningId(null);
 		setAssignTarget("");
 		router.refresh();
@@ -126,7 +150,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Member removed");
+		showUndoToast({
+			message: "Member removed",
+			groupId: group.id,
+			historyEntryId: extractHistoryEntryId(result.data),
+			onUndone: () => router.refresh(),
+		});
 		router.refresh();
 	}
 
