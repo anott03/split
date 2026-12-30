@@ -1,12 +1,14 @@
 "use server";
 
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { Effect, Schema } from "effect";
 import { cookies } from "next/headers";
+import type { MutationReceipt, PlaceholderMutationReceipt } from "@/do/types";
 import { requireCurrentUser } from "@/lib/current-user";
 import { db, query } from "@/lib/db";
-import { expense, expenseSplit, group, groupMember, user } from "@/lib/schema";
-import { ACTIVE_GROUP_COOKIE, isGroupMember } from "@/lib/groups";
+import { callGroupDo } from "@/lib/group-do";
+import { ACTIVE_GROUP_COOKIE } from "@/lib/groups";
+import { user } from "@/lib/schema";
 import {
 	type ActionResult,
 	decodeInput,
@@ -42,7 +44,7 @@ const createGroupSchema = Schema.Struct({
 
 export async function createGroupAction(
 	input: unknown,
-): Promise<ActionResult<{ groupId: string }>> {
+): Promise<ActionResult<{ groupId: string; historyEntryId: string }>> {
 	return runServerAction(
 		"createGroup",
 		Effect.gen(function* () {
@@ -54,7 +56,6 @@ export async function createGroupAction(
 			);
 
 			const groupId = crypto.randomUUID();
-			const now = new Date();
 
 			// The creator is always a member. Dedupe in case they were also passed
 			// in the explicit member list.
@@ -77,24 +78,16 @@ export async function createGroupAction(
 				return yield* reject("One or more selected users do not exist");
 			}
 
-			yield* query("insertGroup", () =>
-				db.batch([
-					db.insert(group).values({
-						id: groupId,
+			const receipt = yield* callGroupDo<MutationReceipt>(
+				"initGroup",
+				groupId,
+				(stub) =>
+					stub.initGroup({
+						groupId,
 						name,
 						createdByUserId: currentUser.id,
-						createdAt: now,
-						updatedAt: now,
+						memberUserIds: membershipUserIds,
 					}),
-					...membershipUserIds.map((userId) =>
-						db.insert(groupMember).values({
-							id: crypto.randomUUID(),
-							groupId,
-							userId,
-							joinedAt: now,
-						}),
-					),
-				] as never),
 			);
 
 			// Auto-switch to the just-created group.
@@ -107,7 +100,7 @@ export async function createGroupAction(
 			yield* Effect.annotateCurrentSpan(attributes);
 			yield* logEvent("Group created", attributes);
 			yield* revalidateHome;
-			return { groupId };
+			return { groupId, historyEntryId: receipt.historyEntryId };
 		}),
 	);
 }
@@ -119,7 +112,12 @@ const memberMutationSchema = Schema.Struct({
 
 export async function addGroupMemberAction(
 	input: unknown,
-): Promise<ActionResult> {
+): Promise<
+	ActionResult<
+		| { alreadyMember: true }
+		| { alreadyMember: false; historyEntryId: string }
+	>
+> {
 	return runServerAction(
 		"addGroupMember",
 		Effect.gen(function* () {
@@ -138,9 +136,6 @@ export async function addGroupMemberAction(
 				"enduser.id": currentUser.id,
 			});
 
-			// Authorization: the caller must already be a member of the group.
-			yield* requireGroupMember(currentUser.id, groupId);
-
 			const [target] = yield* query("selectRealUser", () =>
 				db
 					.select({ id: user.id })
@@ -152,30 +147,37 @@ export async function addGroupMemberAction(
 				return yield* reject("User does not exist");
 			}
 
-			// Idempotent: if already a member, nothing to do.
-			if (yield* isGroupMember(userId, groupId)) {
-				yield* Effect.annotateCurrentSpan("split.member.already_member", true);
-				return;
-			}
-
-			yield* query("insertGroupMember", () =>
-				db.insert(groupMember).values({
-					id: crypto.randomUUID(),
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { alreadyMember: boolean }
+			>("addMember", groupId, (stub) =>
+				stub.addMember({
 					groupId,
+					actorUserId: currentUser.id,
 					userId,
-					joinedAt: new Date(),
 				}),
 			);
 
+			if (receipt.alreadyMember) {
+				yield* Effect.annotateCurrentSpan(
+					"split.member.already_member",
+					true,
+				);
+				return { alreadyMember: true as const };
+			}
+
 			yield* logEvent("Group member added", attributes);
 			yield* revalidateHome;
+			return {
+				alreadyMember: false as const,
+				historyEntryId: receipt.historyEntryId,
+			};
 		}),
 	);
 }
 
 export async function removeGroupMemberAction(
 	input: unknown,
-): Promise<ActionResult> {
+): Promise<ActionResult<{ historyEntryId: string }>> {
 	return runServerAction(
 		"removeGroupMember",
 		Effect.gen(function* () {
@@ -194,84 +196,28 @@ export async function removeGroupMemberAction(
 				"enduser.id": currentUser.id,
 			});
 
-			yield* requireGroupMember(currentUser.id, groupId);
-
-			const [target] = yield* query("selectUser", () =>
-				db
-					.select({ placeholderGroupId: user.placeholderGroupId })
-					.from(user)
-					.where(eq(user.id, userId))
-					.limit(1),
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { isPlaceholder: boolean }
+			>("removeMember", groupId, (stub) =>
+				stub.removeMember({
+					groupId,
+					actorUserId: currentUser.id,
+					userId,
+				}),
 			);
-			if (!target) {
-				return yield* reject("User does not exist");
-			}
 
-			const isPlaceholder = target.placeholderGroupId !== null;
 			yield* Effect.annotateCurrentSpan(
 				"split.member.is_placeholder",
-				isPlaceholder,
+				receipt.isPlaceholder,
 			);
-
-			if (isPlaceholder) {
-				if (target.placeholderGroupId !== groupId) {
-					return yield* reject("User is not a member of this group");
-				}
-				const references = yield* query("selectPlaceholderReferences", () =>
-					db
-						.select({ id: expense.id })
-						.from(expense)
-						.leftJoin(expenseSplit, eq(expenseSplit.expenseId, expense.id))
-						.where(
-							or(
-								eq(expense.paidByUserId, userId),
-								eq(expenseSplit.userId, userId),
-							),
-						)
-						.limit(1),
-				);
-				if (references.length > 0) {
-					return yield* reject(
-						"This person is part of existing transactions. Assign them to a user instead.",
-					);
-				}
-				yield* query("deletePlaceholderUser", () =>
-					db.delete(user).where(eq(user.id, userId)),
-				);
-				yield* logEvent("Placeholder member removed", attributes);
-				yield* revalidateHome;
-				return;
-			}
-
-			const realMemberRows = yield* query("selectRealGroupMembers", () =>
-				db
-					.select({ id: groupMember.id })
-					.from(groupMember)
-					.innerJoin(user, eq(user.id, groupMember.userId))
-					.where(
-						and(
-							eq(groupMember.groupId, groupId),
-							isNull(user.placeholderGroupId),
-						),
-					),
+			yield* logEvent(
+				receipt.isPlaceholder
+					? "Placeholder member removed"
+					: "Group member removed",
+				attributes,
 			);
-			if (realMemberRows.length <= 1) {
-				return yield* reject("Cannot remove the last member of a group");
-			}
-
-			yield* query("deleteGroupMember", () =>
-				db
-					.delete(groupMember)
-					.where(
-						and(
-							eq(groupMember.groupId, groupId),
-							eq(groupMember.userId, userId),
-						),
-					),
-			);
-
-			yield* logEvent("Group member removed", attributes);
 			yield* revalidateHome;
+			return { historyEntryId: receipt.historyEntryId };
 		}),
 	);
 }
@@ -286,7 +232,7 @@ const addPlaceholderMemberSchema = Schema.Struct({
 
 export async function addPlaceholderMemberAction(
 	input: unknown,
-): Promise<ActionResult> {
+): Promise<ActionResult<{ placeholderId: string; historyEntryId: string }>> {
 	return runServerAction(
 		"addPlaceholderMember",
 		Effect.gen(function* () {
@@ -300,36 +246,31 @@ export async function addPlaceholderMemberAction(
 				"split.group.id": groupId,
 			});
 
-			yield* requireGroupMember(currentUser.id, groupId);
-
-			const userId = crypto.randomUUID();
-			const now = new Date();
-
-			yield* query("insertPlaceholderMember", () =>
-				db.batch([
-					db.insert(user).values({
-						id: userId,
-						name,
-						email: `placeholder+${userId}@split.invalid`,
-						placeholderGroupId: groupId,
-						createdAt: now,
-						updatedAt: now,
-					}),
-					db.insert(groupMember).values({
-						id: crypto.randomUUID(),
+			const receipt = yield* callGroupDo<PlaceholderMutationReceipt>(
+				"addPlaceholder",
+				groupId,
+				(stub) =>
+					stub.addPlaceholder({
 						groupId,
-						userId,
-						joinedAt: now,
+						actorUserId: currentUser.id,
+						name,
 					}),
-				]),
 			);
 
-			yield* Effect.annotateCurrentSpan("split.member.id", userId);
-			yield* logEvent("Placeholder member added", {
+			const attributes = {
 				"split.group.id": groupId,
-				"split.member.id": userId,
-			});
+				"split.member.id": receipt.placeholderId,
+			};
+			yield* Effect.annotateCurrentSpan(
+				"split.member.id",
+				receipt.placeholderId,
+			);
+			yield* logEvent("Placeholder member added", attributes);
 			yield* revalidateHome;
+			return {
+				placeholderId: receipt.placeholderId,
+				historyEntryId: receipt.historyEntryId,
+			};
 		}),
 	);
 }
@@ -342,7 +283,7 @@ const assignPlaceholderSchema = Schema.Struct({
 
 export async function assignPlaceholderAction(
 	input: unknown,
-): Promise<ActionResult> {
+): Promise<ActionResult<{ historyEntryId: string }>> {
 	return runServerAction(
 		"assignPlaceholder",
 		Effect.gen(function* () {
@@ -362,24 +303,6 @@ export async function assignPlaceholderAction(
 				"enduser.id": currentUser.id,
 			});
 
-			yield* requireGroupMember(currentUser.id, groupId);
-
-			const [placeholder] = yield* query("selectPlaceholder", () =>
-				db
-					.select({ id: user.id })
-					.from(user)
-					.where(
-						and(
-							eq(user.id, placeholderUserId),
-							eq(user.placeholderGroupId, groupId),
-						),
-					)
-					.limit(1),
-			);
-			if (!placeholder) {
-				return yield* reject("Placeholder not found in this group");
-			}
-
 			const [target] = yield* query("selectRealUser", () =>
 				db
 					.select({ id: user.id })
@@ -391,58 +314,20 @@ export async function assignPlaceholderAction(
 				return yield* reject("User does not exist");
 			}
 
-			yield* query("mergePlaceholder", () =>
-				db.batch([
-					db
-						.insert(groupMember)
-						.values({
-							id: crypto.randomUUID(),
-							groupId,
-							userId,
-							joinedAt: new Date(),
-						})
-						.onConflictDoNothing(),
-					db.run(sql`
-						UPDATE expense_split
-						SET amount_cents = amount_cents + (
-							SELECT p.amount_cents FROM expense_split p
-							WHERE p.expense_id = expense_split.expense_id
-								AND p.user_id = ${placeholderUserId}
-						)
-						WHERE user_id = ${userId}
-							AND expense_id IN (
-								SELECT expense_id FROM expense_split WHERE user_id = ${placeholderUserId}
-							)
-					`),
-					db.run(sql`
-						DELETE FROM expense_split
-						WHERE user_id = ${placeholderUserId}
-							AND expense_id IN (
-								SELECT expense_id FROM expense_split WHERE user_id = ${userId}
-							)
-					`),
-					db
-						.update(expenseSplit)
-						.set({ userId })
-						.where(eq(expenseSplit.userId, placeholderUserId)),
-					db
-						.update(expense)
-						.set({ paidByUserId: userId })
-						.where(eq(expense.paidByUserId, placeholderUserId)),
-					db.run(sql`
-						DELETE FROM expense
-						WHERE kind = 'settlement'
-							AND paid_by_user_id = ${userId}
-							AND id IN (
-								SELECT expense_id FROM expense_split WHERE user_id = ${userId}
-							)
-					`),
-					db.delete(user).where(eq(user.id, placeholderUserId)),
-				]),
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { addedMember: boolean }
+			>("assignPlaceholder", groupId, (stub) =>
+				stub.assignPlaceholder({
+					groupId,
+					actorUserId: currentUser.id,
+					placeholderId: placeholderUserId,
+					targetUserId: userId,
+				}),
 			);
 
 			yield* logEvent("Placeholder assigned to user", attributes);
 			yield* revalidateHome;
+			return { historyEntryId: receipt.historyEntryId };
 		}),
 	);
 }
