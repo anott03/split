@@ -30,9 +30,9 @@ type Props = {
 	expenses: ExpenseRow[];
 	balanceCalculation: BalanceCalculation;
 	settlements: SettlementRow[];
-	history?: HydratedHistoryEntry[];
-	hasMoreHistory?: boolean;
-	placeholderNames?: Record<string, string>;
+	history: HydratedHistoryEntry[];
+	hasMoreHistory: boolean;
+	placeholderNames: Record<string, string>;
 };
 
 export function Dashboard({
@@ -83,8 +83,8 @@ export function Dashboard({
 					<GroupHistoryButton
 						groupId={activeGroup.id}
 						groupName={activeGroup.name}
-						entries={history ?? []}
-						hasMore={hasMoreHistory ?? false}
+						entries={history}
+						hasMore={hasMoreHistory}
 						placeholderNames={placeholderNames}
 					/>
 				</div>

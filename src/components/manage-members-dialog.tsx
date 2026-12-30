@@ -43,14 +43,6 @@ type Props = {
 	allUsers: UserSummary[];
 };
 
-function extractHistoryEntryId(data: unknown): string | undefined {
-	if (!data || typeof data !== "object" || !("historyEntryId" in data)) {
-		return undefined;
-	}
-	const value = (data as { historyEntryId?: unknown }).historyEntryId;
-	return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
 export function ManageMembersDialog({ group, members, allUsers }: Props) {
 	const router = useRouter();
 	const [open, setOpen] = useState(false);
@@ -81,7 +73,10 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 		showUndoToast({
 			message: "Member added",
 			groupId: group.id,
-			historyEntryId: extractHistoryEntryId(result.data),
+			historyEntryId:
+				result.data && "historyEntryId" in result.data
+					? result.data.historyEntryId
+					: undefined,
 			onUndone: () => router.refresh(),
 		});
 		setSelectedToAdd("");
@@ -104,7 +99,7 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 		showUndoToast({
 			message: `${name} added`,
 			groupId: group.id,
-			historyEntryId: extractHistoryEntryId(result.data),
+			historyEntryId: result.data?.historyEntryId,
 			onUndone: () => router.refresh(),
 		});
 		setPlaceholderName("");
@@ -129,7 +124,7 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 		showUndoToast({
 			message: "Transactions assigned",
 			groupId: group.id,
-			historyEntryId: extractHistoryEntryId(result.data),
+			historyEntryId: result.data?.historyEntryId,
 			onUndone: () => router.refresh(),
 		});
 		setAssigningId(null);
@@ -153,7 +148,7 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 		showUndoToast({
 			message: "Member removed",
 			groupId: group.id,
-			historyEntryId: extractHistoryEntryId(result.data),
+			historyEntryId: result.data?.historyEntryId,
 			onUndone: () => router.refresh(),
 		});
 		router.refresh();

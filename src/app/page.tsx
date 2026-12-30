@@ -1,14 +1,9 @@
 import { connection } from "next/server";
 import { getCurrentUser } from "@/lib/current-user";
-import {
-	computeBalances,
-	listExpenses,
-	listSettlements,
-	type UserSummary,
-} from "@/lib/expenses";
+import type { UserSummary } from "@/lib/expenses";
+import { loadGroupDashboard } from "@/lib/group-snapshot";
 import {
 	listAllUsers,
-	listGroupMembers,
 	listUserGroups,
 	resolveActiveGroup,
 } from "@/lib/groups";
@@ -67,18 +62,39 @@ const renderHome = Effect.gen(function* () {
 			/>
 		);
 	}
-	yield* Effect.annotateCurrentSpan("split.group.id", activeGroup.id);
+	// The D1 directory projection can lag behind the GroupLedger DO (e.g. the
+	// user was just removed in the DO). Try the preferred group first, then the
+	// remaining groups, falling back to the empty state instead of a 500.
+	const candidateGroups = [
+		activeGroup,
+		...groups.filter((candidate) => candidate.id !== activeGroup.id),
+	];
+	const loaded = yield* Effect.gen(function* () {
+		for (const candidate of candidateGroups) {
+			const attempt = yield* loadGroupDashboard(
+				candidate.id,
+				currentUser.id,
+				allUsers,
+			).pipe(
+				Effect.map((data) => ({ group: candidate, data })),
+				Effect.catchTag("ActionRejected", () => Effect.succeed(null)),
+			);
+			if (attempt) return attempt;
+		}
+		return null;
+	});
 
-	const { groupMembers, expenses, settlements, balanceCalculation } =
-		yield* Effect.all(
-			{
-				groupMembers: listGroupMembers(activeGroup.id),
-				expenses: listExpenses(activeGroup.id),
-				settlements: listSettlements(activeGroup.id),
-				balanceCalculation: computeBalances(activeGroup.id),
-			},
-			{ concurrency: "unbounded" },
+	if (!loaded) {
+		return (
+			<NoGroupEmptyState
+				currentUser={currentUser}
+				allUsers={allUsers}
+				account={account}
+			/>
 		);
+	}
+
+	yield* Effect.annotateCurrentSpan("split.group.id", loaded.group.id);
 
 	return (
 		<Dashboard
@@ -86,11 +102,14 @@ const renderHome = Effect.gen(function* () {
 			account={account}
 			allUsers={allUsers}
 			groups={groups}
-			activeGroup={activeGroup}
-			groupMembers={groupMembers}
-			expenses={expenses}
-			balanceCalculation={balanceCalculation}
-			settlements={settlements}
+			activeGroup={loaded.group}
+			groupMembers={loaded.data.groupMembers}
+			expenses={loaded.data.expenses}
+			balanceCalculation={loaded.data.balanceCalculation}
+			settlements={loaded.data.settlements}
+			history={loaded.data.history}
+			hasMoreHistory={loaded.data.hasMoreHistory}
+			placeholderNames={loaded.data.placeholderNames}
 		/>
 	);
 }).pipe(
