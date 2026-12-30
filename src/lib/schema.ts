@@ -49,6 +49,7 @@ export const group = sqliteTable("app_group", {
 	createdByUserId: text("created_by_user_id")
 		.notNull()
 		.references(() => user.id, { onDelete: "cascade" }),
+	directoryVersion: integer("directory_version").default(0).notNull(),
 	createdAt: integer("created_at", { mode: "timestamp" })
 		.$defaultFn(() => new Date())
 		.notNull(),
