@@ -283,6 +283,8 @@ export interface AppendHistoryInput {
 	after: HistorySnapshotPayload | null;
 	revertsSeq?: number | null;
 	createdAt?: number;
+	/** Set false when the caller needs to update related rows before pruning. */
+	prune?: boolean;
 }
 
 export function appendHistory(
@@ -312,6 +314,9 @@ export function appendHistory(
 		.where(eq(actionHistory.id, id))
 		.get();
 	if (!row) throw new Error("Failed to append action history entry");
+	if (input.prune !== false) {
+		pruneHistory(db);
+	}
 	return { historyEntryId: id, seq: row.seq };
 }
 
@@ -1224,11 +1229,14 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 		summary: {
 			undoneSeq: target.seq,
 			undoneActionType: target.actionType,
+			undoneEntityType: target.entityType,
+			undoneSummary: parseHistorySummary(target.summaryJson),
 		},
 		before: from,
 		after,
 		revertsSeq: target.seq,
 		createdAt: now,
+		prune: false,
 	});
 	db.update(actionHistory)
 		.set({ revertedBySeq: receipt.seq })

@@ -1,4 +1,4 @@
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, lt } from "drizzle-orm";
 import {
 	expense,
 	expenseSplit,
@@ -256,7 +256,8 @@ export async function syncDirectoryToD1(
 					ON CONFLICT(id) DO UPDATE SET
 						name = excluded.name,
 						updated_at = excluded.updated_at,
-						directory_version = excluded.directory_version`,
+						directory_version = excluded.directory_version
+					WHERE excluded.directory_version >= app_group.directory_version`,
 				)
 				.bind(
 					meta.groupId,
@@ -307,7 +308,12 @@ export async function syncDirectoryToD1(
 		doDb
 			.update(groupMeta)
 			.set({ syncedDirectoryVersion: targetVersion })
-			.where(eq(groupMeta.id, 1))
+			.where(
+				and(
+					eq(groupMeta.id, 1),
+					lt(groupMeta.syncedDirectoryVersion, targetVersion),
+				),
+			)
 			.run();
 		return true;
 	} catch (error) {

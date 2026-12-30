@@ -139,20 +139,39 @@ function validateExpenseInput(input: {
 	return { description };
 }
 
-function collectReferencedRealUserIds(
-	expenses: readonly DoExpense[],
-	placeholders: readonly DoPlaceholder[],
-): string[] {
-	const placeholderIds = new Set(placeholders.map((p) => p.id));
+const SUMMARY_USER_ID_KEYS = [
+	"paidById",
+	"fromId",
+	"toId",
+	"userId",
+	"targetUserId",
+	"previousPaidById",
+] as const;
+
+function collectReferencedRealUserIds(input: {
+	activeMemberIds?: readonly string[];
+	expenses: readonly DoExpense[];
+	placeholders: readonly DoPlaceholder[];
+	history?: readonly HistoryEntryWire[];
+}): string[] {
+	const placeholderIds = new Set(input.placeholders.map((p) => p.id));
 	const referenced = new Set<string>();
-	for (const target of expenses) {
-		if (!placeholderIds.has(target.paidById)) {
-			referenced.add(target.paidById);
-		}
-		for (const split of target.splits) {
-			if (!placeholderIds.has(split.participantId)) {
-				referenced.add(split.participantId);
-			}
+	const add = (userId: string | null | undefined) => {
+		if (typeof userId !== "string" || userId.length === 0) return;
+		if (placeholderIds.has(userId)) return;
+		referenced.add(userId);
+	};
+	for (const userId of input.activeMemberIds ?? []) add(userId);
+	for (const target of input.expenses) {
+		add(target.paidById);
+		for (const split of target.splits) add(split.participantId);
+	}
+	for (const item of input.placeholders) add(item.assignedToUserId);
+	for (const entry of input.history ?? []) {
+		add(entry.actorUserId);
+		for (const key of SUMMARY_USER_ID_KEYS) {
+			const value = entry.summary[key];
+			if (typeof value === "string") add(value);
 		}
 	}
 	return Array.from(referenced).sort();
@@ -184,28 +203,35 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 	}
 
 	private async ensureGroupImported(groupId: string): Promise<void> {
-		const existing = this.db
-			.select({ id: groupMeta.id, groupId: groupMeta.groupId })
-			.from(groupMeta)
-			.where(eq(groupMeta.id, 1))
-			.get();
+		const readMeta = () =>
+			this.db
+				.select({ id: groupMeta.id, groupId: groupMeta.groupId })
+				.from(groupMeta)
+				.where(eq(groupMeta.id, 1))
+				.get();
+		const existing = readMeta();
 		if (existing) {
 			if (existing.groupId !== groupId) {
 				throw new DoError("NOT_FOUND", "Group not found");
 			}
 			return;
 		}
-		await lazyImportGroupFromD1(
-			this.env.DB,
-			this.db,
-			this.ctx.storage,
-			groupId,
-		);
-		const after = this.db
-			.select({ id: groupMeta.id, groupId: groupMeta.groupId })
-			.from(groupMeta)
-			.where(eq(groupMeta.id, 1))
-			.get();
+		await this.ctx.blockConcurrencyWhile(async () => {
+			const inside = readMeta();
+			if (inside) {
+				if (inside.groupId !== groupId) {
+					throw new DoError("NOT_FOUND", "Group not found");
+				}
+				return;
+			}
+			await lazyImportGroupFromD1(
+				this.env.DB,
+				this.db,
+				this.ctx.storage,
+				groupId,
+			);
+		});
+		const after = readMeta();
 		if (!after || after.groupId !== groupId) {
 			throw new DoError("NOT_FOUND", "Group not found");
 		}
@@ -431,15 +457,18 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 			const history: HistoryEntryWire[] = historyRows
 				.slice(0, limit)
 				.map(rowToHistoryEntry);
+			const activeMemberIds = activeMembers.map((row) => row.userId);
 			return {
 				meta: rowToDoMeta(metaRow),
-				activeMemberIds: activeMembers.map((row) => row.userId),
+				activeMemberIds,
 				placeholders,
 				expenses,
-				referencedRealUserIds: collectReferencedRealUserIds(
+				referencedRealUserIds: collectReferencedRealUserIds({
+					activeMemberIds,
 					expenses,
 					placeholders,
-				),
+					history,
+				}),
 				history,
 				hasMoreHistory,
 			};
@@ -472,10 +501,10 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				groupName: metaRow.name,
 				expenses,
 				placeholders,
-				referencedRealUserIds: collectReferencedRealUserIds(
+				referencedRealUserIds: collectReferencedRealUserIds({
 					expenses,
 					placeholders,
-				),
+				}),
 			};
 		});
 	}
@@ -646,6 +675,10 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					amountCents: input.amountCents,
 					paidById: input.paidById,
 					splitCount: nextSplits.length,
+					previousDescription: existing.description,
+					previousAmountCents: existing.amountCents,
+					previousPaidById: existing.paidById,
+					previousSplitCount: existing.splits.length,
 				},
 				before: { kind: "expense.updated", expense: existing },
 				after: { kind: "expense.updated", expense: updated },
@@ -707,6 +740,14 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					description: existing.description,
 					amountCents: existing.amountCents,
 					splitCount: existing.splits.length,
+					...(input.kind === "settlement"
+						? {
+								fromId: existing.paidById,
+								toId:
+									existing.splits[0]?.participantId ??
+									null,
+							}
+						: {}),
 				},
 				before,
 				after: null,
