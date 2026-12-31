@@ -26,6 +26,8 @@ export interface DoGroupMeta {
 	groupId: string;
 	name: string;
 	createdByUserId: string;
+	nextRevision: number;
+	version: number;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -33,6 +35,7 @@ export interface DoGroupMeta {
 export interface DoMember {
 	userId: string;
 	status: "active" | "removed";
+	version: number;
 	joinedAt: number;
 	removedAt: number | null;
 }
@@ -42,6 +45,7 @@ export interface DoPlaceholder {
 	name: string;
 	status: "active" | "removed" | "assigned";
 	assignedToUserId: string | null;
+	version: number;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -50,6 +54,12 @@ export interface DoExpenseSplit {
 	id: string;
 	participantId: string;
 	amountCents: number;
+}
+
+export interface ExpenseSplitDiff {
+	participantId: string;
+	previousCents: number | null;
+	nextCents: number | null;
 }
 
 export interface DoExpense {
@@ -162,6 +172,7 @@ export interface GroupCreatedSnapshot {
 export interface GroupRenamedSnapshot {
 	kind: "group.renamed";
 	name: string;
+	version: number;
 }
 
 export interface MemberAddedSnapshot {

@@ -42,6 +42,8 @@ export function rowToDoMeta(row: GroupMetaRow): DoGroupMeta {
 		groupId: row.groupId,
 		name: row.name,
 		createdByUserId: row.createdByUserId,
+		nextRevision: row.nextRevision,
+		version: row.version,
 		createdAt: row.createdAt,
 		updatedAt: row.updatedAt,
 	};
@@ -51,6 +53,7 @@ export function rowToDoMember(row: MemberRow): DoMember {
 	return {
 		userId: row.userId,
 		status: row.status,
+		version: row.version,
 		joinedAt: row.joinedAt,
 		removedAt: row.removedAt,
 	};
@@ -62,6 +65,7 @@ export function rowToDoPlaceholder(row: PlaceholderRow): DoPlaceholder {
 		name: row.name,
 		status: row.status,
 		assignedToUserId: row.assignedToUserId,
+		version: row.version,
 		createdAt: row.createdAt,
 		updatedAt: row.updatedAt,
 	};
@@ -211,6 +215,10 @@ function assertPlaceholdersActiveForExpense(
 	}
 }
 
+// Each split insert binds 4 SQL variables; stay well below Cloudflare D1's
+// 100-bound-variable limit per statement.
+const SPLIT_INSERT_CHUNK_SIZE = 20;
+
 export function insertExpenseWithSplits(
 	db: DoExecutor,
 	target: DoExpense,
@@ -227,10 +235,15 @@ export function insertExpenseWithSplits(
 			updatedAt: target.updatedAt,
 		})
 		.run();
-	if (target.splits.length > 0) {
+	for (
+		let start = 0;
+		start < target.splits.length;
+		start += SPLIT_INSERT_CHUNK_SIZE
+	) {
+		const chunk = target.splits.slice(start, start + SPLIT_INSERT_CHUNK_SIZE);
 		db.insert(expenseSplit)
 			.values(
-				target.splits.map((split) => ({
+				chunk.map((split) => ({
 					id: split.id,
 					expenseId: target.id,
 					participantId: split.participantId,
@@ -247,10 +260,15 @@ export function replaceExpenseSplits(
 	splits: DoExpenseSplit[],
 ): void {
 	db.delete(expenseSplit).where(eq(expenseSplit.expenseId, expenseId)).run();
-	if (splits.length > 0) {
+	for (
+		let start = 0;
+		start < splits.length;
+		start += SPLIT_INSERT_CHUNK_SIZE
+	) {
+		const chunk = splits.slice(start, start + SPLIT_INSERT_CHUNK_SIZE);
 		db.insert(expenseSplit)
 			.values(
-				splits.map((split) => ({
+				chunk.map((split) => ({
 					id: split.id,
 					expenseId,
 					participantId: split.participantId,
@@ -349,6 +367,27 @@ export function bumpDirectoryVersion(db: DoExecutor, now: number): void {
 		.run();
 }
 
+/**
+ * Allocates a fresh, monotonically increasing logical revision shared across
+ * all entity kinds in the group. Every forward mutation stamps the revision
+ * onto the entities it creates or modifies; undo/redo restores exact
+ * revisions from history snapshots.
+ */
+export function allocateRevision(db: DoExecutor): number {
+	const meta = db
+		.select({ nextRevision: groupMeta.nextRevision })
+		.from(groupMeta)
+		.where(eq(groupMeta.id, 1))
+		.get();
+	if (!meta) throw new DoError("NOT_FOUND", "Group not found");
+	const revision = meta.nextRevision;
+	db.update(groupMeta)
+		.set({ nextRevision: revision + 1 })
+		.where(eq(groupMeta.id, 1))
+		.run();
+	return revision;
+}
+
 // ---------------------------------------------------------------------------
 // Placeholder merge
 // ---------------------------------------------------------------------------
@@ -368,6 +407,7 @@ export function applyPlaceholderMerge(
 	placeholderId: string,
 	targetUserId: string,
 	now: number,
+	versionForExpense: (expenseId: string) => number,
 ): PlaceholderMergeResult {
 	const allExpenses = getAllExpensesWithSplits(db);
 	const modifiedBefore: DoExpense[] = [];
@@ -382,8 +422,8 @@ export function applyPlaceholderMerge(
 		const targetSplit = current.splits.find(
 			(split) => split.participantId === targetUserId,
 		);
-		const splitChanges = placeholderSplit !== undefined;
-		if (!payerChanges && !splitChanges) continue;
+		const hasSplitChanges = placeholderSplit !== undefined;
+		if (!payerChanges && !hasSplitChanges) continue;
 
 		let nextSplits: DoExpenseSplit[] = current.splits.map((split) => ({
 			...split,
@@ -423,10 +463,10 @@ export function applyPlaceholderMerge(
 		}
 
 		modifiedBefore.push(current);
-		if (splitChanges) {
+		if (hasSplitChanges) {
 			replaceExpenseSplits(db, current.id, nextSplits);
 		}
-		const nextVersion = current.version + 1;
+		const nextVersion = versionForExpense(current.id);
 		db.update(expense)
 			.set({
 				paidById: nextPaidById,
@@ -528,7 +568,8 @@ function memberStateMatches(
 	return (
 		current !== undefined &&
 		current.userId === expected.userId &&
-		current.status === expected.status
+		current.status === expected.status &&
+		current.version === expected.version
 	);
 }
 
@@ -575,17 +616,21 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 				.where(eq(groupMeta.id, 1))
 				.get();
 			if (!meta) throw new DoError("NOT_FOUND", "Group not found");
-			if (meta.name !== from.name) {
+			if (meta.name !== from.name || meta.version !== from.version) {
 				throw new DoError(
 					"CONFLICT",
 					"The group name has changed since this action",
 				);
 			}
 			db.update(groupMeta)
-				.set({ name: to.name })
+				.set({ name: to.name, version: to.version })
 				.where(eq(groupMeta.id, 1))
 				.run();
-			after = { kind: "group.renamed", name: to.name };
+			after = {
+				kind: "group.renamed",
+				name: to.name,
+				version: to.version,
+			};
 			directoryChanged = true;
 			break;
 		}
@@ -618,20 +663,26 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 						"Member status has changed since this action",
 					);
 				}
+				if (current.version !== fromPayload.member.version) {
+					throw new DoError(
+						"CONFLICT",
+						"Member has changed since this action",
+					);
+				}
 			}
 
+			const targetMember = toPayload?.member ?? null;
 			const targetActive =
-				toPayload !== null &&
-				toPayload.member !== null &&
-				toPayload.member.status === "active";
-			if (targetActive && toPayload?.member) {
-				const activeSnapshot = toPayload.member;
+				targetMember !== null && targetMember.status === "active";
+			if (targetActive && targetMember) {
+				const activeSnapshot = targetMember;
 				if (current) {
 					db.update(member)
 						.set({
 							status: "active",
 							joinedAt: activeSnapshot.joinedAt,
 							removedAt: null,
+							version: activeSnapshot.version,
 						})
 						.where(eq(member.userId, userId))
 						.run();
@@ -642,6 +693,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 							status: "active",
 							joinedAt: activeSnapshot.joinedAt,
 							removedAt: null,
+							version: activeSnapshot.version,
 						})
 						.run();
 				}
@@ -656,8 +708,8 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					);
 				}
 				const priorRemoved =
-					toPayload?.member && toPayload.member.status === "removed"
-						? toPayload.member
+					targetMember && targetMember.status === "removed"
+						? targetMember
 						: null;
 				db.update(member)
 					.set({
@@ -668,6 +720,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 						removedAt: priorRemoved
 							? priorRemoved.removedAt
 							: now,
+						version: priorRemoved ? priorRemoved.version : 0,
 					})
 					.where(eq(member.userId, userId))
 					.run();
@@ -699,12 +752,19 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					"Member status has changed since this action",
 				);
 			}
+			if (current.version !== from.member.version) {
+				throw new DoError(
+					"CONFLICT",
+					"Member has changed since this action",
+				);
+			}
 			if (to.member.status === "active") {
 				db.update(member)
 					.set({
 						status: "active",
 						joinedAt: to.member.joinedAt,
 						removedAt: null,
+						version: to.member.version,
 					})
 					.where(eq(member.userId, userId))
 					.run();
@@ -718,7 +778,9 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 				db.update(member)
 					.set({
 						status: "removed",
+						joinedAt: to.member.joinedAt,
 						removedAt: to.member.removedAt ?? now,
+						version: to.member.version,
 					})
 					.where(eq(member.userId, userId))
 					.run();
@@ -738,6 +800,9 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 			if (!base) corruptSnapshot();
 			const placeholderId = base.placeholder.id;
 			if (to && to.placeholder.id !== placeholderId) corruptSnapshot();
+			if (from && from.placeholder.id !== placeholderId) {
+				corruptSnapshot();
+			}
 			const current = db
 				.select()
 				.from(placeholder)
@@ -753,11 +818,19 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 						"Placeholder status has changed since this action",
 					);
 				}
-			} else if (current.status !== from.placeholder.status) {
-				throw new DoError(
-					"CONFLICT",
-					"Placeholder status has changed since this action",
-				);
+			} else {
+				if (current.status !== from.placeholder.status) {
+					throw new DoError(
+						"CONFLICT",
+						"Placeholder status has changed since this action",
+					);
+				}
+				if (current.version !== from.placeholder.version) {
+					throw new DoError(
+						"CONFLICT",
+						"Placeholder has changed since this action",
+					);
+				}
 			}
 
 			const desiredStatus: "active" | "removed" =
@@ -766,6 +839,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					: to.placeholder.status === "active"
 						? "active"
 						: "removed";
+			const desiredVersion = to === null ? 0 : to.placeholder.version;
 
 			if (desiredStatus === "active") {
 				if (current.status !== "removed") {
@@ -776,6 +850,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 						status: "active",
 						assignedToUserId: null,
 						updatedAt: now,
+						version: desiredVersion,
 					})
 					.where(eq(placeholder.id, placeholderId))
 					.run();
@@ -790,7 +865,11 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					);
 				}
 				db.update(placeholder)
-					.set({ status: "removed", updatedAt: now })
+					.set({
+						status: "removed",
+						updatedAt: now,
+						version: desiredVersion,
+					})
 					.where(eq(placeholder.id, placeholderId))
 					.run();
 			}
@@ -848,7 +927,8 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 			if (
 				currentPlaceholder.status !== fromPayload.placeholder.status ||
 				currentPlaceholder.assignedToUserId !==
-					fromPayload.placeholder.assignedToUserId
+					fromPayload.placeholder.assignedToUserId ||
+				currentPlaceholder.version !== fromPayload.placeholder.version
 			) {
 				throw new DoError(
 					"CONFLICT",
@@ -896,17 +976,18 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					}
 				}
 
-				// Restore placeholder to active.
+				// Restore placeholder to active with its pre-merge revision.
 				db.update(placeholder)
 					.set({
 						status: "active",
 						assignedToUserId: null,
 						updatedAt: now,
+						version: toPayload.placeholder.version,
 					})
 					.where(eq(placeholder.id, placeholderId))
 					.run();
 
-				// Restore pre-merge expenses, bumping versions.
+				// Restore pre-merge expenses with their exact pre-merge revisions.
 				const restoredAffected: DoExpense[] = [];
 				for (const snapshot of toPayload.affectedExpenses) {
 					const currentExpense = getExpenseWithSplits(db, snapshot.id);
@@ -917,14 +998,13 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 						);
 					}
 					assertPlaceholdersActiveForExpense(db, snapshot);
-					const nextVersion = currentExpense.version + 1;
 					db.update(expense)
 						.set({
 							kind: snapshot.kind,
 							description: snapshot.description,
 							amountCents: snapshot.amountCents,
 							paidById: snapshot.paidById,
-							version: nextVersion,
+							version: snapshot.version,
 							createdAt: snapshot.createdAt,
 							updatedAt: now,
 						})
@@ -933,7 +1013,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					replaceExpenseSplits(db, snapshot.id, snapshot.splits);
 					restoredAffected.push({
 						...snapshot,
-						version: nextVersion,
+						version: snapshot.version,
 						updatedAt: now,
 					});
 				}
@@ -956,35 +1036,50 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					? rowToDoMember(currentTarget)
 					: null;
 				let undoDirectoryChanged = false;
-				if (!toPayload.targetWasAlreadyMember) {
-					if (
-						currentTarget &&
-						currentTarget.status === "active" &&
-						countActiveMembers(db) > 1
-					) {
-						const priorRemoved =
-							toPayload.targetMember &&
-							toPayload.targetMember.status === "removed"
-								? toPayload.targetMember
-								: null;
-						db.update(member)
-							.set({
-								status: "removed",
-								joinedAt: priorRemoved
-									? priorRemoved.joinedAt
-									: currentTarget.joinedAt,
-								removedAt: priorRemoved
-									? priorRemoved.removedAt
-									: now,
-							})
-							.where(eq(member.userId, targetUserId))
-							.run();
-						undoDirectoryChanged = true;
-						const updatedTarget = getMemberRow(db, targetUserId);
-						resultingTarget = updatedTarget
-							? rowToDoMember(updatedTarget)
+				if (toPayload.targetWasAlreadyMember) {
+					const targetBefore = toPayload.targetMember;
+					if (!targetBefore) corruptSnapshot();
+					db.update(member)
+						.set({
+							status: "active",
+							joinedAt: targetBefore.joinedAt,
+							removedAt: null,
+							version: targetBefore.version,
+						})
+						.where(eq(member.userId, targetUserId))
+						.run();
+					const updatedTarget = getMemberRow(db, targetUserId);
+					resultingTarget = updatedTarget
+						? rowToDoMember(updatedTarget)
+						: null;
+				} else if (
+					currentTarget &&
+					currentTarget.status === "active" &&
+					countActiveMembers(db) > 1
+				) {
+					const priorRemoved =
+						toPayload.targetMember &&
+						toPayload.targetMember.status === "removed"
+							? toPayload.targetMember
 							: null;
-					}
+					db.update(member)
+						.set({
+							status: "removed",
+							joinedAt: priorRemoved
+								? priorRemoved.joinedAt
+								: currentTarget.joinedAt,
+							removedAt: priorRemoved
+								? priorRemoved.removedAt
+								: now,
+							version: priorRemoved ? priorRemoved.version : 0,
+						})
+						.where(eq(member.userId, targetUserId))
+						.run();
+					undoDirectoryChanged = true;
+					const updatedTarget = getMemberRow(db, targetUserId);
+					resultingTarget = updatedTarget
+						? rowToDoMember(updatedTarget)
+						: null;
 				}
 
 				const updatedPlaceholder = db
@@ -1032,26 +1127,28 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 
 			let redoDirectoryChanged = false;
 			let targetMemberRow = currentTarget;
+			const targetAfter = toPayload.targetMember;
 			if (!fromPayload.targetWasAlreadyMember) {
+				if (!targetAfter) corruptSnapshot();
 				if (targetMemberRow) {
-					if (targetMemberRow.status !== "active") {
-						db.update(member)
-							.set({
-								status: "active",
-								joinedAt: now,
-								removedAt: null,
-							})
-							.where(eq(member.userId, targetUserId))
-							.run();
-						redoDirectoryChanged = true;
-					}
+					db.update(member)
+						.set({
+							status: "active",
+							joinedAt: targetAfter.joinedAt,
+							removedAt: null,
+							version: targetAfter.version,
+						})
+						.where(eq(member.userId, targetUserId))
+						.run();
+					redoDirectoryChanged = true;
 				} else {
 					db.insert(member)
 						.values({
 							userId: targetUserId,
 							status: "active",
-							joinedAt: now,
+							joinedAt: targetAfter.joinedAt,
 							removedAt: null,
+							version: targetAfter.version,
 						})
 						.run();
 					redoDirectoryChanged = true;
@@ -1065,13 +1162,33 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					"CONFLICT",
 					"Group membership has changed since this action",
 				);
+			} else {
+				if (!targetAfter) corruptSnapshot();
+				db.update(member)
+					.set({ version: targetAfter.version })
+					.where(eq(member.userId, targetUserId))
+					.run();
+				targetMemberRow = getMemberRow(db, targetUserId);
 			}
 
+			const targetVersions = new Map(
+				toPayload.affectedExpenses.map((item) => [item.id, item.version]),
+			);
 			const merge = applyPlaceholderMerge(
 				db,
 				placeholderId,
 				targetUserId,
 				now,
+				(expenseId) => {
+					const version = targetVersions.get(expenseId);
+					if (version === undefined) {
+						throw new DoError(
+							"CONFLICT",
+							"Expenses involving this placeholder have changed since this action",
+						);
+					}
+					return version;
+				},
 			);
 			if (
 				!sameIdSet(merge.modifiedBefore, fromPayload.affectedExpenses) ||
@@ -1088,6 +1205,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					status: "assigned",
 					assignedToUserId: targetUserId,
 					updatedAt: now,
+					version: toPayload.placeholder.version,
 				})
 				.where(eq(placeholder.id, placeholderId))
 				.run();
@@ -1187,14 +1305,13 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 					);
 				}
 				assertPlaceholdersActiveForExpense(db, to.expense);
-				const nextVersion = currentExpense.version + 1;
 				db.update(expense)
 					.set({
 						kind: to.expense.kind,
 						description: to.expense.description,
 						amountCents: to.expense.amountCents,
 						paidById: to.expense.paidById,
-						version: nextVersion,
+						version: to.expense.version,
 						createdAt: to.expense.createdAt,
 						updatedAt: now,
 					})
@@ -1203,7 +1320,7 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 				replaceExpenseSplits(db, to.expense.id, to.expense.splits);
 				after = makeExpenseSnapshot("expense.updated", {
 					...to.expense,
-					version: nextVersion,
+					version: to.expense.version,
 					updatedAt: now,
 				});
 			}

@@ -114,7 +114,7 @@ export async function lazyImportGroupFromD1(
 				FROM expense_split es
 				INNER JOIN expense e ON e.id = es.expense_id
 				WHERE e.group_id = ?
-				ORDER BY es.expense_id ASC, es.participant_id ASC`,
+				ORDER BY es.expense_id ASC, es.user_id ASC`,
 			)
 			.bind(groupId)
 			.all<D1ExpenseSplitRow>(),
@@ -151,6 +151,8 @@ export async function lazyImportGroupFromD1(
 				createdByUserId: groupRow.createdByUserId,
 				directoryVersion: 1,
 				syncedDirectoryVersion: 1,
+				nextRevision: 1,
+				version: 0,
 				createdAt,
 				updatedAt,
 			})
@@ -162,6 +164,7 @@ export async function lazyImportGroupFromD1(
 				.values({
 					userId: row.userId,
 					status: "active",
+					version: 0,
 					joinedAt: toMs(row.joinedAt),
 					removedAt: null,
 				})
@@ -176,6 +179,7 @@ export async function lazyImportGroupFromD1(
 					name: row.name,
 					status: "active",
 					assignedToUserId: null,
+					version: 0,
 					createdAt: toMs(row.createdAt),
 					updatedAt: toMs(row.updatedAt),
 				})
@@ -191,7 +195,7 @@ export async function lazyImportGroupFromD1(
 					description: row.description,
 					amountCents: row.amountCents,
 					paidById: row.paidById,
-					version: 1,
+					version: 0,
 					createdAt: toMs(row.createdAt),
 					updatedAt: toMs(row.updatedAt),
 				})
@@ -269,36 +273,35 @@ export async function syncDirectoryToD1(
 				),
 		);
 
-		if (activeMembers.length === 0) {
-			statements.push(
-				d1
-					.prepare(`DELETE FROM group_member WHERE group_id = ?`)
-					.bind(meta.groupId),
-			);
-		} else {
-			const placeholders = activeMembers.map(() => "?").join(", ");
-			statements.push(
-				d1
-					.prepare(
-						`DELETE FROM group_member
-						WHERE group_id = ? AND user_id NOT IN (${placeholders})`,
-					)
-					.bind(meta.groupId, ...activeMembers.map((row) => row.userId)),
-			);
-		}
+		statements.push(
+			d1
+				.prepare(
+					`DELETE FROM group_member
+					WHERE group_id = ?
+						AND EXISTS (
+							SELECT 1 FROM app_group WHERE id = ? AND directory_version = ?
+						)`,
+				)
+				.bind(meta.groupId, meta.groupId, targetVersion),
+		);
 
 		for (const row of activeMembers) {
 			statements.push(
 				d1
 					.prepare(
 						`INSERT OR IGNORE INTO group_member (id, group_id, user_id, joined_at)
-						VALUES (?, ?, ?, ?)`,
+						SELECT ?, ?, ?, ?
+						WHERE EXISTS (
+							SELECT 1 FROM app_group WHERE id = ? AND directory_version = ?
+						)`,
 					)
 					.bind(
 						crypto.randomUUID(),
 						meta.groupId,
 						row.userId,
 						Math.floor(row.joinedAt / 1000),
+						meta.groupId,
+						targetVersion,
 					),
 			);
 		}
