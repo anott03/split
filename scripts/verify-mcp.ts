@@ -73,12 +73,14 @@ async function main() {
 			db.prepare(`INSERT INTO app_group (id, name, created_by_user_id, created_at, updated_at) VALUES
 				('shared', 'Shared', 'pilot', 1, 1),
 				('stale', 'Private', 'other', 1, 1)`),
+			db.prepare(`INSERT INTO user (id, name, email, email_verified, created_at, updated_at, placeholder_group_id)
+				VALUES ('guest', 'Guest', 'guest@split.invalid', 0, 1, 1, 'shared')`),
 			db.prepare(`INSERT INTO group_member (id, group_id, user_id, joined_at) VALUES
 				('pilot-shared', 'shared', 'pilot', 1),
 				('other-shared', 'shared', 'other', 1),
 				('other-stale', 'stale', 'other', 1)`),
 			db.prepare(`INSERT INTO expense (id, group_id, description, amount_cents, paid_by_user_id, kind, created_at, updated_at) VALUES
-				('a-refund', 'shared', 'Refund', -250, 'pilot', 'expense', 1, 1),
+				('a-refund', 'shared', 'Refund', -250, 'guest', 'expense', 1, 1),
 				('b-payment', 'shared', 'Payment', 100, 'other', 'settlement', 1, 1)`),
 			db.prepare(`INSERT INTO expense_split (id, expense_id, user_id, amount_cents) VALUES
 				('refund-split', 'a-refund', 'other', -250),
@@ -112,6 +114,9 @@ async function main() {
 			.bind(created.data.expenseId).first(), null);
 
 		const url = new URL("/mcp", await miniflare.ready);
+		const wrongRoute = await fetch(new URL("/", url));
+		assert.equal(wrongRoute.status, 404);
+		await wrongRoute.body?.cancel();
 		for (const [headers, status] of [
 			[{}, 401],
 			[{ Authorization: "Bearer " + "0".repeat(64) }, 401],
@@ -120,6 +125,9 @@ async function main() {
 			const response = await fetch(url, { method: "POST", headers });
 			assert.equal(response.status, status);
 			assert.equal(response.headers.get("cache-control"), "no-store");
+			if (status === 401) {
+				assert.equal(response.headers.get("www-authenticate"), 'Bearer realm="split-mcp"');
+			}
 			await response.body?.cancel();
 		}
 		for (const method of ["GET", "DELETE"]) {
@@ -176,7 +184,7 @@ async function main() {
 		assert.deepEqual(second.structuredContent, {
 			transactions: [{
 				...cursor, id: "a-refund", kind: "expense", description: "Refund",
-				amountCents: -250, paidBy: { id: "pilot", name: "Pilot" },
+				amountCents: -250, paidBy: { id: "guest", name: "Guest" },
 			}],
 			nextBefore: null,
 		});
@@ -189,6 +197,12 @@ async function main() {
 			groupId: "stale", actorUserId: "other",
 		});
 		assert.equal(injectedActor.isError, true);
+		await db.prepare("UPDATE user SET placeholder_group_id = 'shared' WHERE id = 'pilot'").run();
+		const placeholderAccount = await fetch(url, {
+			method: "POST", headers: { Authorization: authorization },
+		});
+		assert.equal(placeholderAccount.status, 401);
+		await placeholderAccount.body?.cancel();
 		console.log("MCP verification passed");
 	} finally {
 		try {

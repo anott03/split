@@ -185,10 +185,10 @@ const McpWorker = Cloudflare.Worker(
 		}
 
 		const userId = yield* Config.String("SPLIT_MCP_USER_ID");
-		if (userId.trim() === "") {
+		if (!userId || userId !== userId.trim()) {
 			return yield* Effect.die(
 				new Error(
-					"SPLIT_MCP_USER_ID must be a non-empty string for the mcp-preview stage.",
+					"SPLIT_MCP_USER_ID must be non-empty and have no surrounding whitespace.",
 				),
 			);
 		}
@@ -275,7 +275,7 @@ export const GroupDoWorker = Cloudflare.Worker(
 		}
 		return yield* Effect.die(
 			new Error(
-				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, --stage mcp-preview, or alchemy dev.`,
 			),
 		);
 	}),
@@ -322,7 +322,7 @@ export const Website = Cloudflare.Website.Nextjs(
 		}
 		return yield* Effect.die(
 			new Error(
-				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, --stage mcp-preview, or alchemy dev.`,
 			),
 		);
 	}),
