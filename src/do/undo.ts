@@ -975,6 +975,20 @@ export function runUndo(db: DoExecutor, input: RunUndoInput): RunUndoOutcome {
 						);
 					}
 				}
+				if (!toPayload.targetWasAlreadyMember) {
+					if (!currentTarget || currentTarget.status !== "active") {
+						throw new DoError(
+							"CONFLICT",
+							"Group membership has changed since this action",
+						);
+					}
+					if (countActiveMembers(db) <= 1) {
+						throw new DoError(
+							"CONFLICT",
+							"Cannot remove the last member of the group",
+						);
+					}
+				}
 
 				// Restore placeholder to active with its pre-merge revision.
 				db.update(placeholder)

@@ -16,7 +16,10 @@ import {
 } from "@/components/ui/dialog";
 import type { HistoryActionType } from "@/do/types";
 import { formatRelativeDate } from "@/lib/format";
-import type { HydratedHistoryEntry } from "@/lib/history";
+import {
+	formatHistoryDateChange,
+	type HydratedHistoryEntry,
+} from "@/lib/history";
 import { runAction } from "@/lib/run-action";
 import type { ActionResult } from "@/lib/server-action";
 import { cn } from "@/lib/utils";
@@ -169,6 +172,14 @@ export function HistoryDialog({
 								entry.entryKind === "action" ? null : entry.entryKind;
 							const isPending = pendingId === entry.id;
 							const isRedoAction = entry.nextAction === "redo";
+							const detailLine = [
+								entry.dateChange
+									? formatHistoryDateChange(entry.dateChange)
+									: null,
+								entry.detail,
+							]
+								.filter(Boolean)
+								.join(" · ");
 							return (
 								<li
 									key={entry.id}
@@ -202,9 +213,9 @@ export function HistoryDialog({
 										>
 											{entry.label}
 										</p>
-										{entry.detail ? (
+										{detailLine ? (
 											<p className="mt-0.5 text-xs text-muted-foreground wrap-anywhere">
-												{entry.detail}
+												{detailLine}
 											</p>
 										) : null}
 									</div>

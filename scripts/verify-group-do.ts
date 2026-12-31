@@ -32,6 +32,7 @@ import { DoError, type DoResult } from "../src/do/types";
 import { getExpenseWithSplits, runUndo } from "../src/do/undo";
 import {
 	buildNameMap,
+	formatHistoryDateChange,
 	hydrateHistoryEntry,
 } from "../src/lib/history";
 import type { GroupDoEnv, GroupLedger as GroupLedgerType } from "../src/do/group-ledger";
@@ -1264,8 +1265,87 @@ async function main(): Promise<void> {
 			"undo original placeholder assignment after redo",
 		);
 
+		// Verify partial placeholder-assignment undo is rejected cleanly when
+		// the newly added member has become the sole remaining active member.
+		{
+			const soloRaw = new DatabaseSync(":memory:");
+			soloRaw.exec("PRAGMA foreign_keys = ON;");
+			const soloStorage = new DoStorageShim(soloRaw);
+			const soloDb = drizzle(
+				soloStorage as unknown as DurableObjectStorage,
+				{ schema: doSchema },
+			);
+			await migrate(soloDb, doMigrations);
+			const soloCtx = {
+				storage: soloStorage,
+				blockConcurrencyWhile: async <T>(fn: () => Promise<T>) => fn(),
+			};
+			const soloLedger = new ledgerModule.GroupLedger(
+				soloCtx as unknown as DurableObjectState,
+				{
+					DB: d1,
+					GROUP_LEDGER: {} as unknown as GroupDoEnv["GROUP_LEDGER"],
+				},
+			);
+			await Promise.resolve();
+			const soloGroupId = "group_solo_placeholder_undo";
+			expectOk(
+				await soloLedger.initGroup({
+					groupId: soloGroupId,
+					name: "Solo Undo Test",
+					createdByUserId: alice,
+					memberUserIds: [alice],
+				}),
+				"initGroup solo",
+			);
+			const ph = expectOk(
+				await soloLedger.addPlaceholder({
+					groupId: soloGroupId,
+					actorUserId: alice,
+					name: "Temp Guest",
+				}),
+				"addPlaceholder solo",
+			);
+			const assign = expectOk(
+				await soloLedger.assignPlaceholder({
+					groupId: soloGroupId,
+					actorUserId: alice,
+					placeholderId: ph.placeholderId,
+					targetUserId: bob,
+				}),
+				"assignPlaceholder solo (adds bob)",
+			);
+			expectOk(
+				await soloLedger.removeMember({
+					groupId: soloGroupId,
+					actorUserId: bob,
+					userId: alice,
+				}),
+				"remove alice leaving bob as sole active member",
+			);
+			const undoSolo = await soloLedger.undoAction({
+				groupId: soloGroupId,
+				actorUserId: bob,
+				historyEntryId: assign.historyEntryId,
+			});
+			assert(
+				!undoSolo.ok && undoSolo.code === "CONFLICT",
+				`expected CONFLICT when undoing placeholder assign would remove sole active member, got ${JSON.stringify(undoSolo)}`,
+			);
+			const phRow = soloDb
+				.select()
+				.from(placeholder)
+				.where(eq(placeholder.id, ph.placeholderId))
+				.get();
+			assert(
+				phRow?.status === "assigned",
+				"placeholder must remain assigned after rejected undo (no partial mutation)",
+			);
+			soloRaw.close();
+		}
+
 		console.log(
-			"Scenario 6 PASS: placeholder assign -> undo -> redo + conflict blocking",
+			"Scenario 6 PASS: placeholder assign -> undo -> redo + conflict blocking (incl. last-member guard)",
 		);
 	}
 
@@ -1397,13 +1477,18 @@ async function main(): Promise<void> {
 				previousAmountCents: 3000,
 				previousPaidById: alice,
 				previousSplitCount: 2,
-				transactionDateMs: Date.UTC(2026, 1, 20),
-				previousTransactionDateMs: Date.UTC(2026, 0, 15),
+				transactionDateMs: new Date(2026, 1, 20, 12, 0).getTime(),
+				previousTransactionDateMs: new Date(2026, 0, 15, 12, 0).getTime(),
 				splitChanges: [
 					{
 						participantId: bob,
 						previousCents: 1000,
 						nextCents: 2000,
+					},
+					{
+						participantId: charlie,
+						previousCents: null,
+						nextCents: -500,
 					},
 				],
 			},
@@ -1413,20 +1498,25 @@ async function main(): Promise<void> {
 		};
 		const hydratedEdit = hydrateHistoryEntry(editEntry, names);
 		assert(
-			hydratedEdit.detail?.includes(
-				"date: Jan 15, 2026 → Feb 20, 2026",
-			) === true,
-			`edit detail includes date diff, got ${hydratedEdit.detail}`,
+			hydratedEdit.dateChange !== null,
+			"edit entry populates structured dateChange",
+		);
+		const formattedDateChange = formatHistoryDateChange(
+			hydratedEdit.dateChange!,
+		);
+		assert(
+			formattedDateChange === "date: Jan 15, 2026 → Feb 20, 2026",
+			`dateChange formats in local time, got ${formattedDateChange}`,
 		);
 		assert(
 			hydratedEdit.detail?.includes(
-				"splits: Bob $10.00 → $20.00",
+				"splits: Bob $10.00 → $20.00, Charlie added (-$5.00)",
 			) === true,
-			`edit detail includes splits diff, got ${hydratedEdit.detail}`,
+			`edit detail includes splits diff and clean negative refund wording, got ${hydratedEdit.detail}`,
 		);
 
 		console.log(
-			"Scenario 7 PASS: history hydration labels (action/undo/redo) + date/split edit diffs",
+			"Scenario 7 PASS: history hydration labels (action/undo/redo) + local date & refund split diffs",
 		);
 	}
 

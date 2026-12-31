@@ -14,6 +14,11 @@ import { formatCents } from "@/lib/format";
 export type HistoryEntryKind = "action" | "undo" | "redo";
 export type HistoryNextAction = "undo" | "redo";
 
+export interface HistoryDateChange {
+	previousMs: number;
+	nextMs: number;
+}
+
 export interface HydratedHistoryEntry {
 	seq: number;
 	id: string;
@@ -23,6 +28,7 @@ export interface HydratedHistoryEntry {
 	entityId: string;
 	label: string;
 	detail: string | null;
+	dateChange: HistoryDateChange | null;
 	revertsSeq: number | null;
 	revertedBySeq: number | null;
 	canUndo: boolean;
@@ -81,17 +87,38 @@ function nameFor(
 interface FormattedAction {
 	label: string;
 	detail: string | null;
+	dateChange?: HistoryDateChange | null;
 }
 
-const utcShortDateFormatter = new Intl.DateTimeFormat("en-US", {
-	month: "short",
-	day: "numeric",
-	year: "numeric",
-	timeZone: "UTC",
-});
-
-function formatUtcShortDate(ms: number): string {
-	return utcShortDateFormatter.format(new Date(ms));
+/**
+ * Formats an expense transaction date change in the caller's local timezone,
+ * matching the expense dialog's local date/time pickers.
+ */
+export function formatHistoryDateChange(change: HistoryDateChange): string {
+	const prev = new Date(change.previousMs);
+	const next = new Date(change.nextMs);
+	const prevDate = prev.toLocaleDateString("en-US", {
+		month: "short",
+		day: "numeric",
+		year: "numeric",
+	});
+	const nextDate = next.toLocaleDateString("en-US", {
+		month: "short",
+		day: "numeric",
+		year: "numeric",
+	});
+	if (prevDate !== nextDate) {
+		return `date: ${prevDate} → ${nextDate}`;
+	}
+	const prevTime = prev.toLocaleTimeString("en-US", {
+		hour: "numeric",
+		minute: "2-digit",
+	});
+	const nextTime = next.toLocaleTimeString("en-US", {
+		hour: "numeric",
+		minute: "2-digit",
+	});
+	return `date: ${prevDate} ${prevTime} → ${nextTime}`;
 }
 
 interface SplitChange {
@@ -129,7 +156,7 @@ function formatSplitChanges(
 		const name = nameFor(nameById, change.participantId);
 		const { previousCents, nextCents } = change;
 		if (previousCents === null && nextCents !== null) {
-			return `${name} +${formatCents(nextCents)}`;
+			return `${name} added (${formatCents(nextCents)})`;
 		}
 		if (previousCents !== null && nextCents === null) {
 			return `${name} removed (${formatCents(previousCents)})`;
@@ -271,13 +298,12 @@ function formatUndoable(
 			}
 			const previousDateMs = asNumber(summary.previousTransactionDateMs);
 			const dateMs = asNumber(summary.transactionDateMs);
-			if (previousDateMs !== null && dateMs !== null) {
-				const previousDate = formatUtcShortDate(previousDateMs);
-				const nextDate = formatUtcShortDate(dateMs);
-				if (previousDate !== nextDate) {
-					parts.push(`date: ${previousDate} → ${nextDate}`);
-				}
-			}
+			const dateChange: HistoryDateChange | null =
+				previousDateMs !== null &&
+				dateMs !== null &&
+				previousDateMs !== dateMs
+					? { previousMs: previousDateMs, nextMs: dateMs }
+					: null;
 			const previousPaidById = asString(summary.previousPaidById);
 			if (previousPaidById !== null && previousPaidById !== paidById) {
 				parts.push(
@@ -302,7 +328,10 @@ function formatUndoable(
 				detail:
 					parts.length > 0
 						? parts.join(" · ")
-						: `${amountText} · paid by ${payerName}`,
+						: dateChange
+							? null
+							: `${amountText} · paid by ${payerName}`,
+				dateChange,
 			};
 		}
 
@@ -383,7 +412,11 @@ function formatAction(
 		nameById,
 	);
 	const prefix = depth % 2 === 1 ? "redid" : "undid";
-	return { label: `${prefix}: ${original.label}`, detail: original.detail };
+	return {
+		label: `${prefix}: ${original.label}`,
+		detail: original.detail,
+		dateChange: original.dateChange ?? null,
+	};
 }
 
 export function hydrateHistoryEntry(
@@ -391,7 +424,11 @@ export function hydrateHistoryEntry(
 	nameById: ReadonlyMap<string, string>,
 ): HydratedHistoryEntry {
 	const summary = asRecord(entry.summary);
-	const { label, detail } = formatAction(entry.actionType, summary, nameById);
+	const { label, detail, dateChange = null } = formatAction(
+		entry.actionType,
+		summary,
+		nameById,
+	);
 	const entryKind = entryKindFor(entry.actionType, summary);
 	return {
 		seq: entry.seq,
@@ -402,6 +439,7 @@ export function hydrateHistoryEntry(
 		entityId: entry.entityId,
 		label,
 		detail,
+		dateChange,
 		revertsSeq: entry.revertsSeq,
 		revertedBySeq: entry.revertedBySeq,
 		canUndo:

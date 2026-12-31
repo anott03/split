@@ -18,6 +18,8 @@ CREATE TABLE \`group_meta\` (
 	\`created_by_user_id\` text NOT NULL,
 	\`directory_version\` integer DEFAULT 0 NOT NULL,
 	\`synced_directory_version\` integer DEFAULT 0 NOT NULL,
+	\`next_revision\` integer DEFAULT 1 NOT NULL,
+	\`version\` integer DEFAULT 0 NOT NULL,
 	\`created_at\` integer NOT NULL,
 	\`updated_at\` integer NOT NULL
 );
@@ -25,6 +27,7 @@ CREATE TABLE \`group_meta\` (
 CREATE TABLE \`member\` (
 	\`user_id\` text PRIMARY KEY NOT NULL,
 	\`status\` text NOT NULL,
+	\`version\` integer DEFAULT 0 NOT NULL,
 	\`joined_at\` integer NOT NULL,
 	\`removed_at\` integer
 );
@@ -34,6 +37,7 @@ CREATE TABLE \`placeholder\` (
 	\`name\` text NOT NULL,
 	\`status\` text NOT NULL,
 	\`assigned_to_user_id\` text,
+	\`version\` integer DEFAULT 0 NOT NULL,
 	\`created_at\` integer NOT NULL,
 	\`updated_at\` integer NOT NULL
 );
@@ -85,20 +89,6 @@ CREATE INDEX \`action_history_entity_id_idx\` ON \`action_history\` (\`entity_id
 CREATE INDEX \`action_history_reverts_seq_idx\` ON \`action_history\` (\`reverts_seq\`);
 `;
 
-const m0001 = `
-ALTER TABLE \`group_meta\` ADD \`next_revision\` integer DEFAULT 1 NOT NULL;
---> statement-breakpoint
-ALTER TABLE \`group_meta\` ADD \`version\` integer DEFAULT 0 NOT NULL;
---> statement-breakpoint
-ALTER TABLE \`member\` ADD \`version\` integer DEFAULT 0 NOT NULL;
---> statement-breakpoint
-ALTER TABLE \`placeholder\` ADD \`version\` integer DEFAULT 0 NOT NULL;
---> statement-breakpoint
-UPDATE \`group_meta\` SET \`next_revision\` = (
-	SELECT COALESCE(MAX(\`version\`), 0) + 1 FROM \`expense\`
-);
-`;
-
 export const doMigrations: DoMigrationConfig = {
 	journal: {
 		entries: [
@@ -108,16 +98,9 @@ export const doMigrations: DoMigrationConfig = {
 				tag: "0000_group_ledger",
 				breakpoints: true,
 			},
-			{
-				idx: 1,
-				when: 1796000001000,
-				tag: "0001_unified_versions",
-				breakpoints: true,
-			},
 		],
 	},
 	migrations: {
 		m0000,
-		m0001,
 	},
 };
