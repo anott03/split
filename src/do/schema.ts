@@ -22,6 +22,8 @@ export const groupMeta = sqliteTable("group_meta", {
 	syncedDirectoryVersion: integer("synced_directory_version")
 		.notNull()
 		.default(0),
+	nextRevision: integer("next_revision").notNull().default(1),
+	version: integer("version").notNull().default(0),
 	createdAt: integer("created_at").notNull(),
 	updatedAt: integer("updated_at").notNull(),
 });
@@ -29,6 +31,7 @@ export const groupMeta = sqliteTable("group_meta", {
 export const member = sqliteTable("member", {
 	userId: text("user_id").primaryKey(),
 	status: text("status", { enum: ["active", "removed"] }).notNull(),
+	version: integer("version").notNull().default(0),
 	joinedAt: integer("joined_at").notNull(),
 	removedAt: integer("removed_at"),
 });
@@ -40,6 +43,7 @@ export const placeholder = sqliteTable("placeholder", {
 		enum: ["active", "removed", "assigned"],
 	}).notNull(),
 	assignedToUserId: text("assigned_to_user_id"),
+	version: integer("version").notNull().default(0),
 	createdAt: integer("created_at").notNull(),
 	updatedAt: integer("updated_at").notNull(),
 });

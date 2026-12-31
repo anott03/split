@@ -23,6 +23,7 @@ import {
 	type DoPlaceholder,
 	type DoResult,
 	type ExpenseMutationReceipt,
+	type ExpenseSplitDiff,
 	type GroupExportWire,
 	type GroupSnapshotWire,
 	type HistoryActionType,
@@ -34,6 +35,7 @@ import {
 	type UndoReceipt,
 } from "./types";
 import {
+	allocateRevision,
 	appendHistory,
 	applyPlaceholderMerge,
 	bumpDirectoryVersion,
@@ -167,18 +169,43 @@ function collectReferencedRealUserIds(input: {
 		for (const split of target.splits) add(split.participantId);
 	}
 	for (const item of input.placeholders) add(item.assignedToUserId);
+	const scanSummary = (value: unknown, seen: WeakSet<object>): void => {
+		if (!value || typeof value !== "object") return;
+		if (seen.has(value)) return;
+		seen.add(value);
+		if (Array.isArray(value)) {
+			for (const item of value) scanSummary(item, seen);
+			return;
+		}
+		const record = value as Record<string, unknown>;
+		for (const key of SUMMARY_USER_ID_KEYS) {
+			const field = record[key];
+			if (typeof field === "string") add(field);
+		}
+		if (Array.isArray(record.splitChanges)) {
+			for (const change of record.splitChanges) {
+				if (!change || typeof change !== "object") continue;
+				const participantId = (change as Record<string, unknown>)
+					.participantId;
+				if (typeof participantId === "string") add(participantId);
+			}
+		}
+		for (const nested of Object.values(record)) {
+			if (nested && typeof nested === "object") {
+				scanSummary(nested, seen);
+			}
+		}
+	};
 	for (const entry of input.history ?? []) {
 		add(entry.actorUserId);
-		for (const key of SUMMARY_USER_ID_KEYS) {
-			const value = entry.summary[key];
-			if (typeof value === "string") add(value);
-		}
+		scanSummary(entry.summary, new WeakSet<object>());
 	}
 	return Array.from(referenced).sort();
 }
 
 export class GroupLedger extends DurableObject<GroupDoEnv> {
 	private readonly db: DoDb;
+	private syncInFlight: Promise<void> | null = null;
 
 	constructor(ctx: DurableObjectState, env: GroupDoEnv) {
 		super(ctx, env);
@@ -186,6 +213,33 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 		ctx.storage.sql.exec("PRAGMA foreign_keys = ON;");
 		ctx.blockConcurrencyWhile(async () => {
 			await migrate(this.db, doMigrations);
+			try {
+				const meta = this.db
+					.select({
+						directoryVersion: groupMeta.directoryVersion,
+						syncedDirectoryVersion:
+							groupMeta.syncedDirectoryVersion,
+					})
+					.from(groupMeta)
+					.where(eq(groupMeta.id, 1))
+					.get();
+				if (
+					meta &&
+					meta.syncedDirectoryVersion < meta.directoryVersion
+				) {
+					await ctx.storage.setAlarm(Date.now() + 1_000);
+				}
+			} catch (error) {
+				console.error(
+					"GroupLedger failed to schedule initial directory sync alarm",
+					{
+						error:
+							error instanceof Error
+								? error.message
+								: "unknown error",
+					},
+				);
+			}
 		});
 	}
 
@@ -237,24 +291,114 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 		}
 	}
 
-	private async syncDirectoryAfterCommit(groupId: string): Promise<void> {
-		const ok = await syncDirectoryToD1(this.env.DB, this.db);
-		if (!ok) {
-			try {
-				await this.ctx.storage.setAlarm(Date.now() + 5_000);
-			} catch (error) {
-				console.error(
-					"GroupLedger failed to schedule directory sync alarm",
-					{
+	private readDirectorySyncState(): {
+		directoryVersion: number;
+		syncedDirectoryVersion: number;
+	} | null {
+		return (
+			this.db
+				.select({
+					directoryVersion: groupMeta.directoryVersion,
+					syncedDirectoryVersion: groupMeta.syncedDirectoryVersion,
+				})
+				.from(groupMeta)
+				.where(eq(groupMeta.id, 1))
+				.get() ?? null
+		);
+	}
+
+	private async setSyncAlarm(
+		delayMs: number,
+		reason: string,
+		groupId?: string,
+	): Promise<void> {
+		try {
+			await this.ctx.storage.setAlarm(Date.now() + delayMs);
+		} catch (error) {
+			console.error(
+				`GroupLedger failed to schedule directory sync alarm (${reason})`,
+				{
+					...(groupId ? { groupId } : {}),
+					error:
+						error instanceof Error ? error.message : "unknown error",
+				},
+			);
+		}
+	}
+
+	private async clearSyncAlarm(): Promise<void> {
+		try {
+			await this.ctx.storage.deleteAlarm();
+		} catch (error) {
+			console.error(
+				"GroupLedger failed to clear directory sync alarm",
+				{
+					error:
+						error instanceof Error ? error.message : "unknown error",
+				},
+			);
+		}
+	}
+
+	/**
+	 * Serializes directory syncs per DO instance. A safety-net alarm is set
+	 * before awaiting the D1 batch so an eviction mid-sync self-heals.
+	 */
+	private async syncDirectory(groupId: string): Promise<boolean> {
+		await this.setSyncAlarm(10_000, "safety-net", groupId);
+
+		if (this.syncInFlight) {
+			await this.syncInFlight;
+		}
+
+		while (true) {
+			const state = this.readDirectorySyncState();
+			if (
+				!state ||
+				state.syncedDirectoryVersion >= state.directoryVersion
+			) {
+				await this.clearSyncAlarm();
+				return true;
+			}
+			if (this.syncInFlight) {
+				await this.syncInFlight;
+				continue;
+			}
+
+			let ok = false;
+			const run = (async () => {
+				try {
+					ok = await syncDirectoryToD1(this.env.DB, this.db);
+				} catch (error) {
+					console.error("syncDirectoryToD1 threw unexpectedly", {
 						groupId,
 						error:
 							error instanceof Error
 								? error.message
 								: "unknown error",
-					},
-				);
+					});
+					ok = false;
+				}
+				if (!ok) {
+					await this.setSyncAlarm(5_000, "failure", groupId);
+				}
+			})();
+			this.syncInFlight = run;
+			try {
+				await run;
+			} finally {
+				if (this.syncInFlight === run) {
+					this.syncInFlight = null;
+				}
+			}
+			if (!ok) {
+				return false;
 			}
 		}
+	}
+
+	private async syncDirectoryAfterCommit(groupId: string): Promise<void> {
+		await this.syncDirectory(groupId);
 	}
 
 	private async mutate<T>(
@@ -328,6 +472,8 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					groupId: input.groupId,
 					name,
 					createdByUserId: input.createdByUserId,
+					nextRevision: 1,
+					version: 0,
 					createdAt: now,
 					updatedAt: now,
 				};
@@ -339,6 +485,8 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 						createdByUserId: input.createdByUserId,
 						directoryVersion: 1,
 						syncedDirectoryVersion: 0,
+						nextRevision: 1,
+						version: 0,
 						createdAt: now,
 						updatedAt: now,
 					})
@@ -348,6 +496,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 						.values({
 							userId,
 							status: "active",
+							version: 0,
 							joinedAt: now,
 							removedAt: null,
 						})
@@ -567,6 +716,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				requireActiveParticipant(tx, split.participantId);
 			}
 			const now = Date.now();
+			const revision = allocateRevision(tx);
 			const expenseId = crypto.randomUUID();
 			const target: DoExpense = {
 				id: expenseId,
@@ -574,7 +724,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				description,
 				amountCents: input.amountCents,
 				paidById: input.paidById,
-				version: 1,
+				version: revision,
 				createdAt: input.transactionDateMs,
 				updatedAt: now,
 				splits: input.splits.map((split) => ({
@@ -637,12 +787,43 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				requireActiveParticipant(tx, split.participantId);
 			}
 			const now = Date.now();
-			const nextVersion = existing.version + 1;
+			const nextVersion = allocateRevision(tx);
 			const nextSplits = input.splits.map((split) => ({
 				id: crypto.randomUUID(),
 				participantId: split.participantId,
 				amountCents: split.amountCents,
 			}));
+			const previousByParticipant = new Map(
+				existing.splits.map((split) => [
+					split.participantId,
+					split.amountCents,
+				]),
+			);
+			const nextByParticipant = new Map(
+				nextSplits.map((split) => [
+					split.participantId,
+					split.amountCents,
+				]),
+			);
+			const splitParticipantIds = new Set([
+				...previousByParticipant.keys(),
+				...nextByParticipant.keys(),
+			]);
+			const splitChanges: ExpenseSplitDiff[] = Array.from(
+				splitParticipantIds,
+			)
+				.map((participantId) => ({
+					participantId,
+					previousCents:
+						previousByParticipant.get(participantId) ?? null,
+					nextCents: nextByParticipant.get(participantId) ?? null,
+				}))
+				.filter(
+					(change) => change.previousCents !== change.nextCents,
+				)
+				.sort((left, right) =>
+					left.participantId.localeCompare(right.participantId),
+				);
 			const updated: DoExpense = {
 				...existing,
 				description,
@@ -679,6 +860,9 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					previousAmountCents: existing.amountCents,
 					previousPaidById: existing.paidById,
 					previousSplitCount: existing.splits.length,
+					transactionDateMs: input.transactionDateMs,
+					previousTransactionDateMs: existing.createdAt,
+					splitChanges,
 				},
 				before: { kind: "expense.updated", expense: existing },
 				after: { kind: "expense.updated", expense: updated },
@@ -793,6 +977,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 			requireActiveParticipant(tx, input.fromId);
 			requireActiveParticipant(tx, input.toId);
 			const now = Date.now();
+			const revision = allocateRevision(tx);
 			const expenseId = crypto.randomUUID();
 			const target: DoExpense = {
 				id: expenseId,
@@ -800,7 +985,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				description: "settle up",
 				amountCents: input.amountCents,
 				paidById: input.fromId,
-				version: 1,
+				version: revision,
 				createdAt: now,
 				updatedAt: now,
 				splits: [
@@ -868,12 +1053,18 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					};
 				}
 				const now = Date.now();
+				const revision = allocateRevision(tx);
 				const beforeMember: DoMember | null = current
 					? rowToDoMember(current)
 					: null;
 				if (current) {
 					tx.update(member)
-						.set({ status: "active", joinedAt: now, removedAt: null })
+						.set({
+							status: "active",
+							joinedAt: now,
+							removedAt: null,
+							version: revision,
+						})
 						.where(eq(member.userId, input.userId))
 						.run();
 				} else {
@@ -881,6 +1072,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 						.values({
 							userId: input.userId,
 							status: "active",
+							version: revision,
 							joinedAt: now,
 							removedAt: null,
 						})
@@ -944,9 +1136,14 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 						);
 					}
 					const now = Date.now();
+					const revision = allocateRevision(tx);
 					const before = rowToDoPlaceholder(placeholderRow);
 					tx.update(placeholder)
-						.set({ status: "removed", updatedAt: now })
+						.set({
+							status: "removed",
+							updatedAt: now,
+							version: revision,
+						})
 						.where(eq(placeholder.id, placeholderRow.id))
 						.run();
 					const updatedRow = tx
@@ -991,9 +1188,10 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					);
 				}
 				const now = Date.now();
+				const revision = allocateRevision(tx);
 				const before = rowToDoMember(current);
 				tx.update(member)
-					.set({ status: "removed", removedAt: now })
+					.set({ status: "removed", removedAt: now, version: revision })
 					.where(eq(member.userId, input.userId))
 					.run();
 				const updated = getMemberRow(tx, input.userId);
@@ -1032,12 +1230,14 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				throw new DoError("INVALID", "Name is too long");
 			}
 			const now = Date.now();
+			const revision = allocateRevision(tx);
 			const id = crypto.randomUUID();
 			const target: DoPlaceholder = {
 				id,
 				name,
 				status: "active",
 				assignedToUserId: null,
+				version: revision,
 				createdAt: now,
 				updatedAt: now,
 			};
@@ -1103,6 +1303,7 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 			}
 
 			const now = Date.now();
+			const revision = allocateRevision(tx);
 			const beforePlaceholder = rowToDoPlaceholder(placeholderRow);
 			const currentTarget = getMemberRow(tx, input.targetUserId);
 			const targetWasAlreadyMember =
@@ -1112,21 +1313,23 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				: null;
 			const addedMember = !targetWasAlreadyMember;
 			if (currentTarget) {
-				if (!targetWasAlreadyMember) {
-					tx.update(member)
-						.set({
-							status: "active",
-							joinedAt: now,
-							removedAt: null,
-						})
-						.where(eq(member.userId, input.targetUserId))
-						.run();
-				}
+				tx.update(member)
+					.set({
+						status: "active",
+						joinedAt: targetWasAlreadyMember
+							? currentTarget.joinedAt
+							: now,
+						removedAt: null,
+						version: revision,
+					})
+					.where(eq(member.userId, input.targetUserId))
+					.run();
 			} else {
 				tx.insert(member)
 					.values({
 						userId: input.targetUserId,
 						status: "active",
+						version: revision,
 						joinedAt: now,
 						removedAt: null,
 					})
@@ -1143,12 +1346,14 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 				input.placeholderId,
 				input.targetUserId,
 				now,
+				() => revision,
 			);
 			tx.update(placeholder)
 				.set({
 					status: "assigned",
 					assignedToUserId: input.targetUserId,
 					updatedAt: now,
+					version: revision,
 				})
 				.where(eq(placeholder.id, input.placeholderId))
 				.run();
@@ -1227,33 +1432,25 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 	}
 
 	async alarm(): Promise<void> {
-		const ok = await syncDirectoryToD1(this.env.DB, this.db);
-		const meta = this.db
-			.select({
-				directoryVersion: groupMeta.directoryVersion,
-				syncedDirectoryVersion: groupMeta.syncedDirectoryVersion,
-			})
+		const metaRow = this.db
+			.select()
 			.from(groupMeta)
 			.where(eq(groupMeta.id, 1))
 			.get();
+		const ok = await this.syncDirectory(metaRow?.groupId ?? "");
+		const meta = this.readDirectorySyncState();
 		const stillOutOfSync =
 			!ok ||
-			(meta !== undefined &&
+			(meta !== null &&
 				meta.syncedDirectoryVersion < meta.directoryVersion);
 		if (stillOutOfSync) {
-			try {
-				await this.ctx.storage.setAlarm(Date.now() + 30_000);
-			} catch (error) {
-				console.error(
-					"GroupLedger failed to reschedule directory sync alarm",
-					{
-						error:
-							error instanceof Error
-								? error.message
-								: "unknown error",
-					},
-				);
-			}
+			await this.setSyncAlarm(
+				30_000,
+				"alarm-retry",
+				metaRow?.groupId,
+			);
+		} else {
+			await this.clearSyncAlarm();
 		}
 	}
 }

@@ -85,6 +85,20 @@ CREATE INDEX \`action_history_entity_id_idx\` ON \`action_history\` (\`entity_id
 CREATE INDEX \`action_history_reverts_seq_idx\` ON \`action_history\` (\`reverts_seq\`);
 `;
 
+const m0001 = `
+ALTER TABLE \`group_meta\` ADD \`next_revision\` integer DEFAULT 1 NOT NULL;
+--> statement-breakpoint
+ALTER TABLE \`group_meta\` ADD \`version\` integer DEFAULT 0 NOT NULL;
+--> statement-breakpoint
+ALTER TABLE \`member\` ADD \`version\` integer DEFAULT 0 NOT NULL;
+--> statement-breakpoint
+ALTER TABLE \`placeholder\` ADD \`version\` integer DEFAULT 0 NOT NULL;
+--> statement-breakpoint
+UPDATE \`group_meta\` SET \`next_revision\` = (
+	SELECT COALESCE(MAX(\`version\`), 0) + 1 FROM \`expense\`
+);
+`;
+
 export const doMigrations: DoMigrationConfig = {
 	journal: {
 		entries: [
@@ -94,9 +108,16 @@ export const doMigrations: DoMigrationConfig = {
 				tag: "0000_group_ledger",
 				breakpoints: true,
 			},
+			{
+				idx: 1,
+				when: 1796000001000,
+				tag: "0001_unified_versions",
+				breakpoints: true,
+			},
 		],
 	},
 	migrations: {
 		m0000,
+		m0001,
 	},
 };
