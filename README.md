@@ -14,11 +14,11 @@ The CSV includes one `expense` or `settlement` row per transaction, with the pay
 
 ## Architecture
 
-A single Next.js app deployed entirely on Cloudflare:
+Split runs on Cloudflare:
 
 - **Next.js 16 (App Router) + React 19** — the main page is a server component that resolves the signed-in user, loads the active group's expenses and balances, and renders the dashboard. Client components handle dialogs, forms, and tables.
 - **Cloudflare Workers** — deployed with [Alchemy](https://alchemy.run) (`Cloudflare.Website.Nextjs`, built through OpenNext), with a service binding for caching and image optimization.
-- **Cloudflare D1 (SQLite)** — accessed through **Drizzle ORM**. The schema lives in `src/lib/schema.ts`; users, groups, members, expenses, and splits all live in D1. The Drizzle client (`src/lib/db.ts`) lazily proxies the D1 binding, since bindings are only available in request scope on Workers.
+- **Cloudflare D1 and Durable Objects** — D1 holds user accounts and the group directory. Each group's SQLite-backed `GroupLedger` Durable Object owns membership, transactions, splits, and history. Legacy D1 transactions are imported on a group's first ledger access.
 - **Cloudflare Access** — authentication happens at the edge (one-time PIN). The app verifies the `Cf-Access-Jwt-Assertion` JWT and maps its email to a `user` row (`src/lib/current-user.ts`). The Access application is deployed by the `access` Alchemy stage.
 - **Feature flags** — creating a `user` row for a never-seen email is gated behind a Cloudflare Flagship boolean flag (`sign-up-enabled`, `FLAGS` binding in `alchemy.run.ts`); see `src/lib/flags.ts`.
 - **Effect** — server-side data access (`src/lib/expenses.ts`, `src/lib/groups.ts`) and mutations (`src/lib/*-actions.ts`) use `Effect` for typed, composable error handling. All mutations validate the current user and group membership before touching the database.
@@ -27,7 +27,7 @@ A single Next.js app deployed entirely on Cloudflare:
 
 ### Data model
 
-`user → groupMember → group`, with `expense → expenseSplit` rows per participant. Settlements are rows in the same `expense` table with `kind === "settlement"` and a single split.
+The directory maps `user → groupMember → group`. Within each group ledger, an `expense` has `expenseSplit` rows per participant. Settlements are transactions with `kind === "settlement"` and a single split.
 
 ## Development
 
@@ -78,6 +78,51 @@ pnpm deploy:access     # alchemy deploy --stage access (Cloudflare Access applic
 
 Deploy the `access` stage before the app stages: they look up the Access
 application to bind its audience tag.
+
+## Hosted MCP prototype
+
+The opt-in `mcp-preview` stage hosts a separate `split-mcp-preview` Worker at
+`https://split-mcp-preview.<workers.dev-subdomain>.workers.dev/mcp`. It serves
+stateless [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+with JSON responses and the `2025-11-25` MCP handshake. It binds to the existing
+preview D1 database for accounts and group discovery, and to the preview
+`GroupLedger` namespace for authoritative membership checks and transaction
+reads. The MCP stage does not manage those resources.
+
+The pilot supports one existing non-placeholder Split preview account. Configure
+an MCP client that supports remote HTTP with a custom `Authorization: Bearer
+<token>` header. The Worker checks credentials on every request, rejects browser
+origins, and does not use Split's website login. A dedicated Cloudflare Access
+application with Managed OAuth is a candidate for per-user sign-in. OAuth-only
+clients cannot connect to this pilot.
+
+| Tool | Inputs | Result |
+| --- | --- | --- |
+| `list_groups` | `limit` (1–25), `offset` | Group IDs and names; pass `nextOffset` to continue, even if a page is empty after filtering stale directory entries. |
+| `list_transactions` | `groupId`, `limit` (1–100), `before` | Expenses and settlements with signed USD cents, UTC dates, and payer names. Pass `nextBefore` to continue. Only current group members can read a page. |
+
+Both tools default to 25 items and expose no account email fields. Pages reflect
+current data; edits or directory changes can affect subsequent pages.
+
+To enable the pilot, apply the preview D1 migrations and deploy the website's
+`preview` stage from this revision first, so its `GroupLedger` Worker has the
+read RPCs. Enable your account's `workers.dev` subdomain, then set the pilot
+account's `user.id` from `split-preview` and generate a dedicated secret:
+
+```sh
+export SPLIT_MCP_USER_ID='<existing preview user.id>'
+export SPLIT_MCP_TOKEN="$(openssl rand -hex 32)"
+pnpm plan:mcp-preview
+pnpm deploy:mcp-preview
+```
+
+The stage prints the endpoint URL. Store the generated token securely for the
+client; to revoke it, redeploy with a new token. As with the website, the
+underlying bindings permit writes: the read-only boundary is the MCP tool
+surface. A first ledger read can trigger the existing lazy import.
+
+Run `pnpm exec tsx scripts/verify-mcp.ts` to exercise the MCP client, Worker,
+and ledger locally with disposable data.
 
 ## Telemetry
 

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { count, desc, eq, lt } from "drizzle-orm";
+import { and, count, desc, eq, inArray, lt, or } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { lazyImportGroupFromD1, syncDirectoryToD1 } from "./d1-sync";
@@ -26,6 +26,9 @@ import {
 	type ExpenseSplitDiff,
 	type GroupExportWire,
 	type GroupSnapshotWire,
+	type GroupSummaryWire,
+	type GroupTransactionsCursor,
+	type GroupTransactionsWire,
 	type HistoryActionType,
 	type HistoryEntityType,
 	type HistoryEntryWire,
@@ -655,6 +658,125 @@ export class GroupLedger extends DurableObject<GroupDoEnv> {
 					placeholders,
 				}),
 			};
+		});
+	}
+
+	async getGroupSummary(input: {
+		groupId: string;
+		actorUserId: string;
+	}): Promise<DoResult<GroupSummaryWire>> {
+		return this.runResult(async () => {
+			await this.ensureGroupImported(input.groupId);
+			return this.db.transaction((tx) => {
+				requireActiveMember(tx, input.actorUserId);
+				const metaRow = tx
+					.select({ groupId: groupMeta.groupId, name: groupMeta.name })
+					.from(groupMeta)
+					.where(eq(groupMeta.id, 1))
+					.get();
+				if (!metaRow || metaRow.groupId !== input.groupId) {
+					throw new DoError("NOT_FOUND", "Group not found");
+				}
+				return { id: metaRow.groupId, name: metaRow.name };
+			});
+		});
+	}
+
+	async listGroupTransactions(input: {
+		groupId: string;
+		actorUserId: string;
+		limit: number;
+		before?: GroupTransactionsCursor;
+	}): Promise<DoResult<GroupTransactionsWire>> {
+		return this.runResult(async () => {
+			await this.ensureGroupImported(input.groupId);
+			return this.db.transaction((tx) => {
+				requireActiveMember(tx, input.actorUserId);
+				const metaRow = tx
+					.select({ groupId: groupMeta.groupId })
+					.from(groupMeta)
+					.where(eq(groupMeta.id, 1))
+					.get();
+				if (!metaRow || metaRow.groupId !== input.groupId) {
+					throw new DoError("NOT_FOUND", "Group not found");
+				}
+
+				const { limit, before } = input;
+				if (
+					typeof limit !== "number" ||
+					!Number.isInteger(limit) ||
+					limit < 1 ||
+					limit > 100
+				) {
+					throw new DoError(
+						"INVALID",
+						"Limit must be an integer between 1 and 100",
+					);
+				}
+				if (
+					before !== undefined &&
+					(
+						before === null ||
+						typeof before !== "object" ||
+						typeof before.id !== "string" ||
+						before.id.length === 0 ||
+						!Number.isSafeInteger(before.createdAt)
+					)
+				) {
+					throw new DoError("INVALID", "Invalid pagination cursor");
+				}
+
+				const cursorFilter =
+					before !== undefined
+						? or(
+								lt(expense.createdAt, before.createdAt),
+								and(
+									eq(expense.createdAt, before.createdAt),
+									lt(expense.id, before.id),
+								),
+							)
+						: undefined;
+				const rows = tx
+					.select({
+						id: expense.id,
+						kind: expense.kind,
+						description: expense.description,
+						amountCents: expense.amountCents,
+						createdAt: expense.createdAt,
+						paidById: expense.paidById,
+					})
+					.from(expense)
+					.where(cursorFilter)
+					.orderBy(desc(expense.createdAt), desc(expense.id))
+					.limit(limit + 1)
+					.all();
+				const hasMore = rows.length > limit;
+				const transactions = rows.slice(0, limit);
+				const last = transactions[transactions.length - 1];
+
+				const payerIds = Array.from(
+					new Set(transactions.map((row) => row.paidById)),
+				);
+				const placeholders: { id: string; name: string }[] = [];
+				for (let index = 0; index < payerIds.length; index += 50) {
+					const chunk = payerIds.slice(index, index + 50);
+					placeholders.push(
+						...tx
+							.select({ id: placeholder.id, name: placeholder.name })
+							.from(placeholder)
+							.where(inArray(placeholder.id, chunk))
+							.all(),
+					);
+				}
+				return {
+					transactions,
+					nextBefore:
+						hasMore && last !== undefined
+							? { createdAt: last.createdAt, id: last.id }
+							: null,
+					placeholders,
+				};
+			});
 		});
 	}
 

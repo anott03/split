@@ -134,6 +134,19 @@ export interface GroupExportWire {
 	referencedRealUserIds: string[];
 }
 
+export interface GroupSummaryWire {
+	id: string;
+	name: string;
+}
+
+export type GroupTransactionsCursor = Pick<DoExpense, "createdAt" | "id">;
+
+export interface GroupTransactionsWire {
+	transactions: Pick<DoExpense, "id" | "kind" | "description" | "amountCents" | "createdAt" | "paidById">[];
+	nextBefore: GroupTransactionsCursor | null;
+	placeholders: Pick<DoPlaceholder, "id" | "name">[];
+}
+
 export interface MutationReceipt {
 	historyEntryId: string;
 	seq: number;

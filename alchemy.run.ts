@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
+import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -8,8 +9,11 @@ import * as Redacted from "effect/Redacted";
 import type { GroupLedger } from "./src/do/worker";
 
 const WORKER_NAME = "split";
+const PREVIEW_GROUP_DO_WORKER_NAME = `${WORKER_NAME}-group-do-preview`;
+const MCP_WORKER_NAME = "split-mcp-preview";
 const DOMAIN = "split.twdl.us";
 const DEV_PORT = 3000;
+const MCP_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 
 const compatibility = {
 	// >= 2026-07-28 for `ctx.tracing` (Effect spans mirrored into Workers Traces).
@@ -168,6 +172,62 @@ const PublicAssetsApplication = Cloudflare.Access.Application("PublicAssets", {
 	policies: [{ decision: "bypass", include: ["everyone"] }],
 });
 
+const McpWorker = Cloudflare.Worker(
+	"McpWorker",
+	Effect.gen(function* () {
+		const { stage } = yield* Stack;
+		if (stage !== "mcp-preview") {
+			return yield* Effect.die(
+				new Error(
+					`The MCP Worker is only available in the mcp-preview stage (got "${stage}").`,
+				),
+			);
+		}
+
+		const userId = yield* Config.String("SPLIT_MCP_USER_ID");
+		if (!userId || userId !== userId.trim()) {
+			return yield* Effect.die(
+				new Error(
+					"SPLIT_MCP_USER_ID must be non-empty and have no surrounding whitespace.",
+				),
+			);
+		}
+
+		const token = yield* Config.Redacted("SPLIT_MCP_TOKEN");
+		if (!MCP_TOKEN_PATTERN.test(Redacted.value(token))) {
+			return yield* Effect.die(
+				new Error(
+					"SPLIT_MCP_TOKEN must be 64 lowercase hex characters for the mcp-preview stage (generate with `openssl rand -hex 32`).",
+				),
+			);
+		}
+
+		return {
+			name: MCP_WORKER_NAME,
+			main: "./src/mcp/worker.ts",
+			env: {
+				DB: Cloudflare.D1.Database.lookup({
+					databaseId: previewResources.databaseId,
+				}),
+				GROUP_LEDGER: Cloudflare.DurableObject<GroupLedger>("GroupLedger", {
+					scriptName: PREVIEW_GROUP_DO_WORKER_NAME,
+				}),
+				SPLIT_MCP_USER_ID: userId,
+				SPLIT_MCP_TOKEN: token,
+			},
+			compatibility,
+			observability: {
+				enabled: true,
+				logs: { enabled: true, invocationLogs: true },
+				traces: { enabled: true },
+			},
+			workersDev: { enabled: true, previewsEnabled: false },
+		};
+	}),
+);
+
+export type McpEnv = Cloudflare.InferEnv<typeof McpWorker>;
+
 export const GroupDoWorker = Cloudflare.Worker(
 	"GroupDoWorker",
 	Effect.gen(function* () {
@@ -189,7 +249,7 @@ export const GroupDoWorker = Cloudflare.Worker(
 		}
 		if (stage === "preview") {
 			return {
-				name: `${WORKER_NAME}-group-do-preview`,
+				name: PREVIEW_GROUP_DO_WORKER_NAME,
 				main: "./src/do/worker.ts",
 				compatibility,
 				observability: yield* Observability,
@@ -215,7 +275,7 @@ export const GroupDoWorker = Cloudflare.Worker(
 		}
 		return yield* Effect.die(
 			new Error(
-				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, --stage mcp-preview, or alchemy dev.`,
 			),
 		);
 	}),
@@ -262,7 +322,7 @@ export const Website = Cloudflare.Website.Nextjs(
 		}
 		return yield* Effect.die(
 			new Error(
-				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, or alchemy dev.`,
+				`Unknown stage "${stage}". Use --stage prod, --stage preview, --stage access, --stage mcp-preview, or alchemy dev.`,
 			),
 		);
 	}),
@@ -282,6 +342,15 @@ export default Alchemy.Stack(
 			const app = yield* AccessApplication;
 			yield* PublicAssetsApplication;
 			return { url: app.domain };
+		}
+		if (stage === "mcp-preview") {
+			const mcp = yield* McpWorker;
+			const url = mcp.url.pipe(
+				Output.map((value) =>
+					value === undefined ? value : new URL("/mcp", value).toString(),
+				),
+			);
+			return { url };
 		}
 		const site = yield* Website;
 		return { url: site.url };
