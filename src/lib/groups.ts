@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { db } from "@/lib/db";
 import { group, groupMember, user } from "@/lib/schema";
@@ -12,11 +12,14 @@ export type GroupSummary = {
 	createdByUserId: string;
 };
 
-export class ListAllUsersError extends Data.TaggedError("ListAllUsersError")<{
-    readonly cause: unknown;
-}> {}
+export type GroupMember = {
+	id: string;
+	name: string;
+	email: string;
+	isPlaceholder: boolean;
+};
 
-export class ListGroupMembersError extends Data.TaggedError("ListGroupMembersError")<{
+export class ListAllUsersError extends Data.TaggedError("ListAllUsersError")<{
     readonly cause: unknown;
 }> {}
 
@@ -48,7 +51,9 @@ export function listUserGroups(userId: string) {
             .where(eq(groupMember.userId, userId))
             .orderBy(asc(group.name)),
         catch: (cause) => new ListUserGroupsError({ cause }),
-    });
+    }).pipe(
+        Effect.withSpan("listUserGroups", { attributes: { "enduser.id": userId } }),
+    );
 }
 
 /**
@@ -70,26 +75,9 @@ export function isGroupMember(userId: string, groupId: string) {
             catch: (cause) => new IsGroupMemberError({ cause }),
         });
         return rows.length > 0;
-    });
-}
-
-/**
- * List all members of a group, sorted by name.
- */
-export function listGroupMembers(groupId: string) {
-    return Effect.tryPromise({
-        try: () => db
-            .select({
-                id: user.id,
-                name: user.name,
-                email: user.email,
-            })
-            .from(groupMember)
-            .innerJoin(user, eq(user.id, groupMember.userId))
-            .where(eq(groupMember.groupId, groupId))
-            .orderBy(asc(user.name)),
-        catch: (cause) => new ListGroupMembersError({ cause }),
-    });
+    }).pipe(
+        Effect.withSpan("isGroupMember", { attributes: { "enduser.id": userId, "split.group.id": groupId } }),
+    );
 }
 
 /**
@@ -100,9 +88,12 @@ export function listAllUsers() {
         try: () => db
             .select({ id: user.id, name: user.name, email: user.email })
             .from(user)
+            .where(isNull(user.placeholderGroupId))
             .orderBy(asc(user.name)),
         catch: (cause) => new ListAllUsersError({ cause }),
-    });
+    }).pipe(
+        Effect.withSpan("listAllUsers"),
+    );
 }
 
 /**
@@ -129,5 +120,7 @@ export function resolveActiveGroup(userId: string, groups?: GroupSummary[]) {
         }
 
         return userGroups[0];
-    });
+    }).pipe(
+        Effect.withSpan("resolveActiveGroup", { attributes: { "enduser.id": userId } }),
+    );
 }

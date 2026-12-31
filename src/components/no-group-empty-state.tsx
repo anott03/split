@@ -1,4 +1,8 @@
 import type { UserSummary } from "@/lib/expenses";
+import {
+	AccountSettingsDialog,
+	type AccountSettings,
+} from "@/components/account-settings-dialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { CreateGroupDialog } from "@/components/create-group-dialog";
 import { SignOutButton } from "@/components/sign-out-button";
@@ -7,9 +11,10 @@ import { ThemeToggle } from "@/components/theme-toggle";
 type Props = {
 	currentUser: UserSummary;
 	allUsers: UserSummary[];
+	account: AccountSettings;
 };
 
-export function NoGroupEmptyState({ currentUser, allUsers }: Props) {
+export function NoGroupEmptyState({ currentUser, allUsers, account }: Props) {
 	return (
 		<main className="min-h-screen bg-stone-200 font-mono text-stone-900 dark:bg-background dark:text-foreground">
 			<div className="mx-auto flex max-w-5xl flex-col gap-6 px-5 py-8">
@@ -22,6 +27,7 @@ export function NoGroupEmptyState({ currentUser, allUsers }: Props) {
 						<span className="text-xs text-stone-700 dark:text-stone-300">
 							signed in as <strong>{currentUser.name}</strong>
 						</span>
+						<AccountSettingsDialog {...account} />
 						<SignOutButton />
 					</div>
 				</header>

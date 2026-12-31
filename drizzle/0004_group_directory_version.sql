@@ -1,0 +1,1 @@
+ALTER TABLE `app_group` ADD `directory_version` integer DEFAULT 0 NOT NULL;

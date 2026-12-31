@@ -20,6 +20,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { createGroupAction } from "@/lib/groups-actions";
+import { runAction } from "@/lib/run-action";
 import type { UserSummary } from "@/lib/expenses";
 
 type Props = {
@@ -54,10 +55,12 @@ export function CreateGroupDialog({ allUsers, currentUserId }: Props) {
 			return;
 		}
 		setIsSubmitting(true);
-		const result = await createGroupAction({
-			name: name.trim(),
-			memberUserIds: memberIds,
-		});
+		const result = await runAction(() =>
+			createGroupAction({
+				name: name.trim(),
+				memberUserIds: memberIds,
+			}),
+		);
 		setIsSubmitting(false);
 		if (!result.ok) {
 			setError(result.error);

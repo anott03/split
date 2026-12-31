@@ -1,214 +1,365 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
-import { z } from "zod";
-import { Effect } from "effect";
-import { cookies, headers } from "next/headers";
-import { revalidatePath } from "next/cache";
-import { auth } from "@/lib/auth";
-import { db } from "@/lib/db";
-import { group, groupMember, user } from "@/lib/schema";
-import { ACTIVE_GROUP_COOKIE, isGroupMember } from "@/lib/groups";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { Effect, Schema } from "effect";
+import { cookies } from "next/headers";
+import type { MutationReceipt, PlaceholderMutationReceipt } from "@/do/types";
+import { requireCurrentUser } from "@/lib/current-user";
+import { chunkArray, db, query } from "@/lib/db";
+import { callGroupDo } from "@/lib/group-do";
+import { ACTIVE_GROUP_COOKIE } from "@/lib/groups";
+import { user } from "@/lib/schema";
+import {
+	type ActionResult,
+	decodeInput,
+	reject,
+	requireGroupMember,
+	revalidateHome,
+	runServerAction,
+} from "@/lib/server-action";
+import { logEvent } from "@/lib/telemetry";
 
-export type ActionResult<T = undefined> =
-	| { ok: true; data?: T }
-	| { ok: false; error: string };
+const setActiveGroupCookie = (groupId: string) =>
+	Effect.promise(() => cookies()).pipe(
+		Effect.map((cookieStore) =>
+			cookieStore.set(ACTIVE_GROUP_COOKIE, groupId, {
+				httpOnly: true,
+				sameSite: "lax",
+				path: "/",
+				// 1 year
+				maxAge: 60 * 60 * 24 * 365,
+			}),
+		),
+	);
 
-async function requireSession() {
-	const session = await auth.api.getSession({ headers: await headers() });
-	if (!session) throw new Error("Not authenticated");
-	return session;
-}
-
-const createGroupSchema = z.object({
-	name: z.string().trim().min(1, "Name is required").max(80),
-	memberUserIds: z.array(z.string()).default([]),
+const createGroupSchema = Schema.Struct({
+	name: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Name is required" }),
+		Schema.isMaxLength(80),
+	),
+	memberUserIds: Schema.Array(Schema.String).pipe(
+		Schema.withDecodingDefault(Effect.succeed([])),
+	),
 });
 
 export async function createGroupAction(
 	input: unknown,
-): Promise<ActionResult<{ groupId: string }>> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+): Promise<ActionResult<{ groupId: string; historyEntryId: string }>> {
+	return runServerAction(
+		"createGroup",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			yield* Effect.annotateCurrentSpan("enduser.id", currentUser.id);
+			const { name, memberUserIds } = yield* decodeInput(
+				createGroupSchema,
+				input,
+			);
 
-	const parsed = createGroupSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
-	}
-	const { name, memberUserIds } = parsed.data;
+			const groupId = crypto.randomUUID();
 
-	const groupId = crypto.randomUUID();
-	const now = new Date();
+			// The creator is always a member. Dedupe in case they were also passed
+			// in the explicit member list.
+			const membershipUserIds = Array.from(
+				new Set([currentUser.id, ...memberUserIds]),
+			);
 
-	// The creator is always a member. Dedupe in case they were also passed in
-	// the explicit member list.
-	const membershipUserIds = Array.from(
-		new Set([session.user.id, ...memberUserIds]),
-	);
+			const realUsers = (
+				yield* Effect.forEach(chunkArray(membershipUserIds), (chunk) =>
+					query("selectRealUsersById", () =>
+						db
+							.select({ id: user.id })
+							.from(user)
+							.where(
+								and(
+									inArray(user.id, chunk),
+									isNull(user.placeholderGroupId),
+								),
+							),
+					),
+				)
+			).flat();
+			if (realUsers.length !== membershipUserIds.length) {
+				return yield* reject("One or more selected users do not exist");
+			}
 
-	await db.batch([
-		db.insert(group).values({
-			id: groupId,
-			name,
-			createdByUserId: session.user.id,
-			createdAt: now,
-			updatedAt: now,
-		}),
-		...membershipUserIds.map((userId) =>
-			db.insert(groupMember).values({
-				id: crypto.randomUUID(),
+			const receipt = yield* callGroupDo<MutationReceipt>(
+				"initGroup",
 				groupId,
-				userId,
-				joinedAt: now,
-			}),
-		),
-	] as never);
+				(stub) =>
+					stub.initGroup({
+						groupId,
+						name,
+						createdByUserId: currentUser.id,
+						memberUserIds: membershipUserIds,
+					}),
+			);
 
-	// Auto-switch to the just-created group.
-	const cookieStore = await cookies();
-	cookieStore.set(ACTIVE_GROUP_COOKIE, groupId, {
-		httpOnly: true,
-		sameSite: "lax",
-		path: "/",
-		// 1 year
-		maxAge: 60 * 60 * 24 * 365,
-	});
+			// Auto-switch to the just-created group.
+			yield* setActiveGroupCookie(groupId);
 
-	revalidatePath("/");
-	return { ok: true, data: { groupId } };
+			const attributes = {
+				"split.group.id": groupId,
+				"split.group.member_count": membershipUserIds.length,
+			};
+			yield* Effect.annotateCurrentSpan(attributes);
+			yield* logEvent("Group created", attributes);
+			yield* revalidateHome;
+			return { groupId, historyEntryId: receipt.historyEntryId };
+		}),
+	);
 }
 
-const memberMutationSchema = z.object({
-	groupId: z.string().min(1),
-	userId: z.string().min(1),
+const memberMutationSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	userId: Schema.String.check(Schema.isMinLength(1)),
 });
 
 export async function addGroupMemberAction(
 	input: unknown,
-): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+): Promise<
+	ActionResult<
+		| { alreadyMember: true }
+		| { alreadyMember: false; historyEntryId: string }
+	>
+> {
+	return runServerAction(
+		"addGroupMember",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const { groupId, userId } = yield* decodeInput(
+				memberMutationSchema,
+				input,
+				"Invalid input",
+			);
+			const attributes = {
+				"split.group.id": groupId,
+				"split.member.id": userId,
+			};
+			yield* Effect.annotateCurrentSpan({
+				...attributes,
+				"enduser.id": currentUser.id,
+			});
 
-	const parsed = memberMutationSchema.safeParse(input);
-	if (!parsed.success) {
-		return { ok: false, error: "Invalid input" };
-	}
-	const { groupId, userId } = parsed.data;
+			const [target] = yield* query("selectRealUser", () =>
+				db
+					.select({ id: user.id })
+					.from(user)
+					.where(and(eq(user.id, userId), isNull(user.placeholderGroupId)))
+					.limit(1),
+			);
+			if (!target) {
+				return yield* reject("User does not exist");
+			}
 
-	// Authorization: the caller must already be a member of the group.
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { alreadyMember: boolean }
+			>("addMember", groupId, (stub) =>
+				stub.addMember({
+					groupId,
+					actorUserId: currentUser.id,
+					userId,
+				}),
+			);
 
-	// Confirm the target user actually exists.
-	const targetExists = await db
-		.select({ id: user.id })
-		.from(user)
-		.where(eq(user.id, userId))
-		.limit(1);
-	if (targetExists.length === 0) {
-		return { ok: false, error: "User does not exist" };
-	}
+			if (receipt.alreadyMember) {
+				yield* Effect.annotateCurrentSpan(
+					"split.member.already_member",
+					true,
+				);
+				return { alreadyMember: true as const };
+			}
 
-	// Idempotent: if already a member, nothing to do.
-	if (await Effect.runPromise(isGroupMember(userId, groupId))) {
-		return { ok: true };
-	}
-
-	await db.insert(groupMember).values({
-		id: crypto.randomUUID(),
-		groupId,
-		userId,
-		joinedAt: new Date(),
-	});
-
-	revalidatePath("/");
-	return { ok: true };
+			yield* logEvent("Group member added", attributes);
+			yield* revalidateHome;
+			return {
+				alreadyMember: false as const,
+				historyEntryId: receipt.historyEntryId,
+			};
+		}),
+	);
 }
 
 export async function removeGroupMemberAction(
 	input: unknown,
-): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+): Promise<ActionResult<{ historyEntryId: string }>> {
+	return runServerAction(
+		"removeGroupMember",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const { groupId, userId } = yield* decodeInput(
+				memberMutationSchema,
+				input,
+				"Invalid input",
+			);
+			const attributes = {
+				"split.group.id": groupId,
+				"split.member.id": userId,
+			};
+			yield* Effect.annotateCurrentSpan({
+				...attributes,
+				"enduser.id": currentUser.id,
+			});
 
-	const parsed = memberMutationSchema.safeParse(input);
-	if (!parsed.success) {
-		return { ok: false, error: "Invalid input" };
-	}
-	const { groupId, userId } = parsed.data;
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { isPlaceholder: boolean }
+			>("removeMember", groupId, (stub) =>
+				stub.removeMember({
+					groupId,
+					actorUserId: currentUser.id,
+					userId,
+				}),
+			);
 
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
-
-	// Don't let the last member leave — that would orphan the group's expenses.
-	const memberCountRows = await db
-		.select({ id: groupMember.id })
-		.from(groupMember)
-		.where(eq(groupMember.groupId, groupId));
-	if (memberCountRows.length <= 1) {
-		return {
-			ok: false,
-			error: "Cannot remove the last member of a group",
-		};
-	}
-
-	await db
-		.delete(groupMember)
-		.where(
-			and(eq(groupMember.groupId, groupId), eq(groupMember.userId, userId)),
-		);
-
-	revalidatePath("/");
-	return { ok: true };
+			yield* Effect.annotateCurrentSpan(
+				"split.member.is_placeholder",
+				receipt.isPlaceholder,
+			);
+			yield* logEvent(
+				receipt.isPlaceholder
+					? "Placeholder member removed"
+					: "Group member removed",
+				attributes,
+			);
+			yield* revalidateHome;
+			return { historyEntryId: receipt.historyEntryId };
+		}),
+	);
 }
 
-const setActiveSchema = z.object({ groupId: z.string().min(1) });
+const addPlaceholderMemberSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	name: Schema.Trim.check(
+		Schema.isMinLength(1, { message: "Name is required" }),
+		Schema.isMaxLength(80),
+	),
+});
+
+export async function addPlaceholderMemberAction(
+	input: unknown,
+): Promise<ActionResult<{ placeholderId: string; historyEntryId: string }>> {
+	return runServerAction(
+		"addPlaceholderMember",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const { groupId, name } = yield* decodeInput(
+				addPlaceholderMemberSchema,
+				input,
+			);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": groupId,
+			});
+
+			const receipt = yield* callGroupDo<PlaceholderMutationReceipt>(
+				"addPlaceholder",
+				groupId,
+				(stub) =>
+					stub.addPlaceholder({
+						groupId,
+						actorUserId: currentUser.id,
+						name,
+					}),
+			);
+
+			const attributes = {
+				"split.group.id": groupId,
+				"split.member.id": receipt.placeholderId,
+			};
+			yield* Effect.annotateCurrentSpan(
+				"split.member.id",
+				receipt.placeholderId,
+			);
+			yield* logEvent("Placeholder member added", attributes);
+			yield* revalidateHome;
+			return {
+				placeholderId: receipt.placeholderId,
+				historyEntryId: receipt.historyEntryId,
+			};
+		}),
+	);
+}
+
+const assignPlaceholderSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	placeholderUserId: Schema.String.check(Schema.isMinLength(1)),
+	userId: Schema.String.check(Schema.isMinLength(1)),
+});
+
+export async function assignPlaceholderAction(
+	input: unknown,
+): Promise<ActionResult<{ historyEntryId: string }>> {
+	return runServerAction(
+		"assignPlaceholder",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const { groupId, placeholderUserId, userId } = yield* decodeInput(
+				assignPlaceholderSchema,
+				input,
+				"Invalid input",
+			);
+			const attributes = {
+				"split.group.id": groupId,
+				"split.placeholder.id": placeholderUserId,
+				"split.member.id": userId,
+			};
+			yield* Effect.annotateCurrentSpan({
+				...attributes,
+				"enduser.id": currentUser.id,
+			});
+
+			const [target] = yield* query("selectRealUser", () =>
+				db
+					.select({ id: user.id })
+					.from(user)
+					.where(and(eq(user.id, userId), isNull(user.placeholderGroupId)))
+					.limit(1),
+			);
+			if (!target) {
+				return yield* reject("User does not exist");
+			}
+
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { addedMember: boolean }
+			>("assignPlaceholder", groupId, (stub) =>
+				stub.assignPlaceholder({
+					groupId,
+					actorUserId: currentUser.id,
+					placeholderId: placeholderUserId,
+					targetUserId: userId,
+				}),
+			);
+
+			yield* logEvent("Placeholder assigned to user", attributes);
+			yield* revalidateHome;
+			return { historyEntryId: receipt.historyEntryId };
+		}),
+	);
+}
+
+const setActiveSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+});
 
 export async function setActiveGroupAction(
 	input: unknown,
 ): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+	return runServerAction(
+		"setActiveGroup",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const { groupId } = yield* decodeInput(
+				setActiveSchema,
+				input,
+				"Invalid input",
+			);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": groupId,
+			});
 
-	const parsed = setActiveSchema.safeParse(input);
-	if (!parsed.success) {
-		return { ok: false, error: "Invalid input" };
-	}
-	const { groupId } = parsed.data;
-
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
-
-	const cookieStore = await cookies();
-	cookieStore.set(ACTIVE_GROUP_COOKIE, groupId, {
-		httpOnly: true,
-		sameSite: "lax",
-		path: "/",
-		maxAge: 60 * 60 * 24 * 365,
-	});
-
-	revalidatePath("/");
-	return { ok: true };
+			yield* requireGroupMember(currentUser.id, groupId);
+			yield* setActiveGroupCookie(groupId);
+			yield* revalidateHome;
+		}),
+	);
 }

@@ -1,303 +1,260 @@
 "use server";
 
-import { eq, inArray } from "drizzle-orm";
-import { Effect } from "effect";
-import { headers } from "next/headers";
-import { revalidatePath } from "next/cache";
-import { auth } from "@/lib/auth";
-import { db } from "@/lib/db";
-import { expense, expenseSplit, groupMember, user } from "@/lib/schema";
+import { Effect, Schema } from "effect";
+import type { ExpenseMutationReceipt, MutationReceipt } from "@/do/types";
+import { requireCurrentUser } from "@/lib/current-user";
 import {
 	createExpenseInputSchema,
 	createSettlementInputSchema,
 	updateExpenseInputSchema,
 } from "@/lib/expenses-schema";
-import { isGroupMember } from "@/lib/groups";
-import { and } from "drizzle-orm";
+import { callGroupDo } from "@/lib/group-do";
+import {
+	type ActionResult,
+	decodeInput,
+	revalidateHome,
+	runServerAction,
+} from "@/lib/server-action";
+import { logEvent } from "@/lib/telemetry";
 
-export type ActionResult = { ok: true } | { ok: false; error: string };
-
-async function requireSession() {
-	const session = await auth.api.getSession({ headers: await headers() });
-	if (!session) {
-		throw new Error("Not authenticated");
-	}
-	return session;
-}
-
-/**
- * Returns true if every user id is a member of the given group.
- */
-async function allUsersInGroup(
-	groupId: string,
-	userIds: string[],
-): Promise<boolean> {
-	if (userIds.length === 0) return true;
-	const rows = await db
-		.select({ userId: groupMember.userId })
-		.from(groupMember)
-		.where(
-			and(
-				eq(groupMember.groupId, groupId),
-				inArray(groupMember.userId, userIds),
-			),
-		);
-	return rows.length === userIds.length;
-}
+const deleteTransactionSchema = Schema.Struct({
+	groupId: Schema.String.check(Schema.isMinLength(1)),
+	id: Schema.String.check(Schema.isMinLength(1)),
+});
 
 export async function createExpenseAction(
 	input: unknown,
-): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+): Promise<ActionResult<{ expenseId: string; historyEntryId: string }>> {
+	return runServerAction(
+		"createExpense",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const data = yield* decodeInput(createExpenseInputSchema, input);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": data.groupId,
+			});
 
-	const parsed = createExpenseInputSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
-	}
-	const data = parsed.data;
+			const receipt = yield* callGroupDo<ExpenseMutationReceipt>(
+				"createExpense",
+				data.groupId,
+				(stub) =>
+					stub.createExpense({
+						groupId: data.groupId,
+						actorUserId: currentUser.id,
+						description: data.description,
+						amountCents: data.amountCents,
+						paidById: data.paidByUserId,
+						transactionDateMs: data.transactionDate.getTime(),
+						splits: data.splits.map((s) => ({
+							participantId: s.userId,
+							amountCents: s.amountCents,
+						})),
+					}),
+			);
 
-	// Caller must be a member of the target group.
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, data.groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
-
-	// All referenced users (payer + participants) must also be members.
-	const userIds = Array.from(
-		new Set([data.paidByUserId, ...data.splits.map((s) => s.userId)]),
-	);
-	const existingUsers = await db
-		.select({ id: user.id })
-		.from(user)
-		.where(inArray(user.id, userIds));
-	if (existingUsers.length !== userIds.length) {
-		return { ok: false, error: "One or more selected users do not exist" };
-	}
-	if (!(await allUsersInGroup(data.groupId, userIds))) {
-		return {
-			ok: false,
-			error: "Payer and participants must all be members of the group",
-		};
-	}
-
-	const now = new Date();
-	const expenseId = crypto.randomUUID();
-
-	const inserts = [
-		db.insert(expense).values({
-			id: expenseId,
-			kind: "expense",
-			groupId: data.groupId,
-			description: data.description,
-			amountCents: data.amountCents,
-			paidByUserId: data.paidByUserId,
-			createdAt: data.transactionDate,
-			updatedAt: now,
+			const attributes = {
+				"split.expense.id": receipt.expenseId,
+				"split.expense.amount_cents": data.amountCents,
+				"split.expense.split_count": data.splits.length,
+				"split.history.seq": receipt.seq,
+			};
+			yield* Effect.annotateCurrentSpan(attributes);
+			yield* logEvent("Expense created", {
+				...attributes,
+				"split.group.id": data.groupId,
+			});
+			yield* revalidateHome;
+			return {
+				expenseId: receipt.expenseId,
+				historyEntryId: receipt.historyEntryId,
+			};
 		}),
-		...data.splits.map((s) =>
-			db.insert(expenseSplit).values({
-				id: crypto.randomUUID(),
-				expenseId,
-				userId: s.userId,
-				amountCents: s.amountCents,
-			}),
-		),
-	];
-
-	await db.batch(inserts as [(typeof inserts)[0], ...typeof inserts]);
-
-	revalidatePath("/");
-	return { ok: true };
+	);
 }
 
 export async function updateExpenseAction(
 	input: unknown,
-): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+): Promise<ActionResult<{ expenseId: string; historyEntryId: string }>> {
+	return runServerAction(
+		"updateExpense",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const data = yield* decodeInput(updateExpenseInputSchema, input);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": data.groupId,
+				"split.expense.id": data.id,
+			});
 
-	const parsed = updateExpenseInputSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
-	}
-	const data = parsed.data;
+			const receipt = yield* callGroupDo<ExpenseMutationReceipt>(
+				"updateExpense",
+				data.groupId,
+				(stub) =>
+					stub.updateExpense({
+						groupId: data.groupId,
+						actorUserId: currentUser.id,
+						expenseId: data.id,
+						description: data.description,
+						amountCents: data.amountCents,
+						paidById: data.paidByUserId,
+						transactionDateMs: data.transactionDate.getTime(),
+						splits: data.splits.map((s) => ({
+							participantId: s.userId,
+							amountCents: s.amountCents,
+						})),
+					}),
+			);
 
-	const target = await db
-		.select({ id: expense.id, groupId: expense.groupId })
-		.from(expense)
-		.where(and(eq(expense.id, data.id), eq(expense.kind, "expense")))
-		.limit(1);
-	if (target.length === 0) {
-		return { ok: false, error: "Expense not found" };
-	}
-	const groupId = target[0].groupId;
-	if (!groupId) {
-		return { ok: false, error: "Expense is not attached to a group" };
-	}
-	if (groupId !== data.groupId) {
-		return { ok: false, error: "Expense does not belong to this group" };
-	}
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
-
-	const userIds = Array.from(
-		new Set([data.paidByUserId, ...data.splits.map((s) => s.userId)]),
+			const attributes = {
+				"split.expense.id": receipt.expenseId,
+				"split.expense.amount_cents": data.amountCents,
+				"split.expense.split_count": data.splits.length,
+				"split.history.seq": receipt.seq,
+			};
+			yield* Effect.annotateCurrentSpan(attributes);
+			yield* logEvent("Expense updated", {
+				...attributes,
+				"split.group.id": data.groupId,
+			});
+			yield* revalidateHome;
+			return {
+				expenseId: receipt.expenseId,
+				historyEntryId: receipt.historyEntryId,
+			};
+		}),
 	);
-	const existingUsers = await db
-		.select({ id: user.id })
-		.from(user)
-		.where(inArray(user.id, userIds));
-	if (existingUsers.length !== userIds.length) {
-		return { ok: false, error: "One or more selected users do not exist" };
-	}
-	if (!(await allUsersInGroup(groupId, userIds))) {
-		return {
-			ok: false,
-			error: "Payer and participants must all be members of the group",
-		};
-	}
-
-	const now = new Date();
-	const updates = [
-		db
-			.update(expense)
-			.set({
-				description: data.description,
-				amountCents: data.amountCents,
-				paidByUserId: data.paidByUserId,
-				createdAt: data.transactionDate,
-				updatedAt: now,
-			})
-			.where(eq(expense.id, data.id)),
-		db.delete(expenseSplit).where(eq(expenseSplit.expenseId, data.id)),
-		...data.splits.map((s) =>
-			db.insert(expenseSplit).values({
-				id: crypto.randomUUID(),
-				expenseId: data.id,
-				userId: s.userId,
-				amountCents: s.amountCents,
-			}),
-		),
-	];
-
-	await db.batch(updates as [(typeof updates)[0], ...typeof updates]);
-
-	revalidatePath("/");
-	return { ok: true };
 }
 
-export async function deleteExpenseAction(id: string): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+export async function deleteExpenseAction(
+	input: unknown,
+): Promise<ActionResult<{ historyEntryId: string }>> {
+	return runServerAction(
+		"deleteExpense",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const data = yield* decodeInput(
+				deleteTransactionSchema,
+				input,
+				"Invalid input",
+			);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": data.groupId,
+				"split.expense.id": data.id,
+			});
 
-	if (!id || typeof id !== "string") {
-		return { ok: false, error: "Invalid expense id" };
-	}
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { kind: "expense" | "settlement" }
+			>("deleteTransaction", data.groupId, (stub) =>
+				stub.deleteTransaction({
+					groupId: data.groupId,
+					actorUserId: currentUser.id,
+					kind: "expense",
+					expenseId: data.id,
+				}),
+			);
 
-	// Authorization: must be a member of the group the expense belongs to.
-	const target = await db
-		.select({ id: expense.id, groupId: expense.groupId })
-		.from(expense)
-		.where(eq(expense.id, id))
-		.limit(1);
-	if (target.length === 0) {
-		return { ok: false, error: "Expense not found" };
-	}
-	const groupId = target[0].groupId;
-	if (groupId && !(await Effect.runPromise(isGroupMember(session.user.id, groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
-
-	await db.delete(expense).where(eq(expense.id, id));
-	revalidatePath("/");
-	return { ok: true };
+			const attributes = {
+				"split.expense.id": data.id,
+				"split.history.seq": receipt.seq,
+			};
+			yield* Effect.annotateCurrentSpan(attributes);
+			yield* logEvent("Expense deleted", {
+				...attributes,
+				"split.group.id": data.groupId,
+			});
+			yield* revalidateHome;
+			return { historyEntryId: receipt.historyEntryId };
+		}),
+	);
 }
 
 export async function createSettlementAction(
 	input: unknown,
-): Promise<ActionResult> {
-	let session;
-	try {
-		session = await requireSession();
-	} catch {
-		return { ok: false, error: "Not authenticated" };
-	}
+): Promise<ActionResult<{ expenseId: string; historyEntryId: string }>> {
+	return runServerAction(
+		"createSettlement",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const data = yield* decodeInput(createSettlementInputSchema, input);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": data.groupId,
+			});
 
-	const parsed = createSettlementInputSchema.safeParse(input);
-	if (!parsed.success) {
-		return {
-			ok: false,
-			error: parsed.error.issues[0]?.message ?? "Invalid input",
-		};
-	}
-	const data = parsed.data;
+			const receipt = yield* callGroupDo<ExpenseMutationReceipt>(
+				"createSettlement",
+				data.groupId,
+				(stub) =>
+					stub.createSettlement({
+						groupId: data.groupId,
+						actorUserId: currentUser.id,
+						fromId: data.fromUserId,
+						toId: data.toUserId,
+						amountCents: data.amountCents,
+					}),
+			);
 
-	if (!(await Effect.runPromise(isGroupMember(session.user.id, data.groupId)))) {
-		return { ok: false, error: "You are not a member of this group" };
-	}
-
-	const userIds = [data.fromUserId, data.toUserId];
-	const existingUsers = await db
-		.select({ id: user.id })
-		.from(user)
-		.where(inArray(user.id, userIds));
-	if (existingUsers.length !== userIds.length) {
-		return { ok: false, error: "One or more selected users do not exist" };
-	}
-	if (!(await allUsersInGroup(data.groupId, userIds))) {
-		return {
-			ok: false,
-			error: "Both users must be members of the group",
-		};
-	}
-
-	const now = new Date();
-	const expenseId = crypto.randomUUID();
-
-	await db.batch([
-		db.insert(expense).values({
-			id: expenseId,
-			kind: "settlement",
-			groupId: data.groupId,
-			description: "settle up",
-			amountCents: data.amountCents,
-			paidByUserId: data.fromUserId,
-			createdAt: now,
-			updatedAt: now,
+			const attributes = {
+				"split.settlement.id": receipt.expenseId,
+				"split.settlement.amount_cents": data.amountCents,
+				"split.history.seq": receipt.seq,
+			};
+			yield* Effect.annotateCurrentSpan(attributes);
+			yield* logEvent("Settlement recorded", {
+				...attributes,
+				"split.group.id": data.groupId,
+			});
+			yield* revalidateHome;
+			return {
+				expenseId: receipt.expenseId,
+				historyEntryId: receipt.historyEntryId,
+			};
 		}),
-		db.insert(expenseSplit).values({
-			id: crypto.randomUUID(),
-			expenseId,
-			userId: data.toUserId,
-			amountCents: data.amountCents,
-		}),
-	]);
-
-	revalidatePath("/");
-	return { ok: true };
+	);
 }
 
 export async function deleteSettlementAction(
-	id: string,
-): Promise<ActionResult> {
-	return deleteExpenseAction(id);
+	input: unknown,
+): Promise<ActionResult<{ historyEntryId: string }>> {
+	return runServerAction(
+		"deleteSettlement",
+		Effect.gen(function* () {
+			const currentUser = yield* requireCurrentUser;
+			const data = yield* decodeInput(
+				deleteTransactionSchema,
+				input,
+				"Invalid input",
+			);
+			yield* Effect.annotateCurrentSpan({
+				"enduser.id": currentUser.id,
+				"split.group.id": data.groupId,
+				"split.settlement.id": data.id,
+			});
+
+			const receipt = yield* callGroupDo<
+				MutationReceipt & { kind: "expense" | "settlement" }
+			>("deleteTransaction", data.groupId, (stub) =>
+				stub.deleteTransaction({
+					groupId: data.groupId,
+					actorUserId: currentUser.id,
+					kind: "settlement",
+					expenseId: data.id,
+				}),
+			);
+
+			const attributes = {
+				"split.settlement.id": data.id,
+				"split.history.seq": receipt.seq,
+			};
+			yield* Effect.annotateCurrentSpan(attributes);
+			yield* logEvent("Settlement deleted", {
+				...attributes,
+				"split.group.id": data.groupId,
+			});
+			yield* revalidateHome;
+			return { historyEntryId: receipt.historyEntryId };
+		}),
+	);
 }
