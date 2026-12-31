@@ -11,6 +11,9 @@ import {
 } from "@/do/types";
 import { formatCents } from "@/lib/format";
 
+export type HistoryEntryKind = "action" | "undo" | "redo";
+export type HistoryNextAction = "undo" | "redo";
+
 export interface HydratedHistoryEntry {
 	seq: number;
 	id: string;
@@ -24,6 +27,8 @@ export interface HydratedHistoryEntry {
 	revertedBySeq: number | null;
 	canUndo: boolean;
 	createdAtMs: number;
+	entryKind: HistoryEntryKind;
+	nextAction: HistoryNextAction;
 }
 
 export function buildNameMap(
@@ -76,6 +81,91 @@ function nameFor(
 interface FormattedAction {
 	label: string;
 	detail: string | null;
+}
+
+const utcShortDateFormatter = new Intl.DateTimeFormat("en-US", {
+	month: "short",
+	day: "numeric",
+	year: "numeric",
+	timeZone: "UTC",
+});
+
+function formatUtcShortDate(ms: number): string {
+	return utcShortDateFormatter.format(new Date(ms));
+}
+
+interface SplitChange {
+	participantId: string;
+	previousCents: number | null;
+	nextCents: number | null;
+}
+
+function asNullableCents(value: unknown): number | null | undefined {
+	if (value === null) return null;
+	return asNumber(value) ?? undefined;
+}
+
+function parseSplitChanges(value: unknown): SplitChange[] {
+	if (!Array.isArray(value)) return [];
+	const changes: SplitChange[] = [];
+	for (const item of value) {
+		const record = asRecord(item);
+		const participantId = asString(record.participantId);
+		const previousCents = asNullableCents(record.previousCents);
+		const nextCents = asNullableCents(record.nextCents);
+		if (participantId === null) continue;
+		if (previousCents === undefined || nextCents === undefined) continue;
+		if (previousCents === nextCents) continue;
+		changes.push({ participantId, previousCents, nextCents });
+	}
+	return changes;
+}
+
+function formatSplitChanges(
+	changes: readonly SplitChange[],
+	nameById: ReadonlyMap<string, string>,
+): string {
+	const formatted = changes.map((change) => {
+		const name = nameFor(nameById, change.participantId);
+		const { previousCents, nextCents } = change;
+		if (previousCents === null && nextCents !== null) {
+			return `${name} +${formatCents(nextCents)}`;
+		}
+		if (previousCents !== null && nextCents === null) {
+			return `${name} removed (${formatCents(previousCents)})`;
+		}
+		if (previousCents !== null && nextCents !== null) {
+			return `${name} ${formatCents(previousCents)} → ${formatCents(nextCents)}`;
+		}
+		return name;
+	});
+	const shown = formatted.slice(0, 4);
+	const rest = formatted.length - shown.length;
+	return `splits: ${shown.join(", ")}${rest > 0 ? ` +${rest} more` : ""}`;
+}
+
+/**
+ * Number of nested undo entries in an undo chain. A normal action returns 0;
+ * an undo of a normal action returns 0; an undo of an undo returns 1; etc.
+ */
+function undoChainDepth(summary: Record<string, unknown>): number {
+	let depth = 0;
+	let current = summary;
+	let undoneType = asString(current.undoneActionType);
+	while (undoneType === "undo") {
+		depth += 1;
+		current = asRecord(current.undoneSummary);
+		undoneType = asString(current.undoneActionType);
+	}
+	return depth;
+}
+
+function entryKindFor(
+	actionType: HistoryActionType,
+	summary: Record<string, unknown>,
+): HistoryEntryKind {
+	if (actionType !== "undo") return "action";
+	return undoChainDepth(summary) % 2 === 0 ? "undo" : "redo";
 }
 
 function formatUndoable(
@@ -179,19 +269,33 @@ function formatUndoable(
 					`amount: ${formatCents(previousAmount)} → ${formatCents(amount)}`,
 				);
 			}
+			const previousDateMs = asNumber(summary.previousTransactionDateMs);
+			const dateMs = asNumber(summary.transactionDateMs);
+			if (previousDateMs !== null && dateMs !== null) {
+				const previousDate = formatUtcShortDate(previousDateMs);
+				const nextDate = formatUtcShortDate(dateMs);
+				if (previousDate !== nextDate) {
+					parts.push(`date: ${previousDate} → ${nextDate}`);
+				}
+			}
 			const previousPaidById = asString(summary.previousPaidById);
 			if (previousPaidById !== null && previousPaidById !== paidById) {
 				parts.push(
 					`payer: ${nameFor(nameById, previousPaidById)} → ${payerName}`,
 				);
 			}
-			const previousSplitCount = asNumber(summary.previousSplitCount);
-			if (
-				previousSplitCount !== null &&
-				splitCount !== null &&
-				previousSplitCount !== splitCount
-			) {
-				parts.push(`splits: ${previousSplitCount} → ${splitCount}`);
+			const splitChanges = parseSplitChanges(summary.splitChanges);
+			if (splitChanges.length > 0) {
+				parts.push(formatSplitChanges(splitChanges, nameById));
+			} else {
+				const previousSplitCount = asNumber(summary.previousSplitCount);
+				if (
+					previousSplitCount !== null &&
+					splitCount !== null &&
+					previousSplitCount !== splitCount
+				) {
+					parts.push(`splits: ${previousSplitCount} → ${splitCount}`);
+				}
 			}
 			return {
 				label: `edited "${description}"`,
@@ -286,11 +390,9 @@ export function hydrateHistoryEntry(
 	entry: HistoryEntryWire,
 	nameById: ReadonlyMap<string, string>,
 ): HydratedHistoryEntry {
-	const { label, detail } = formatAction(
-		entry.actionType,
-		asRecord(entry.summary),
-		nameById,
-	);
+	const summary = asRecord(entry.summary);
+	const { label, detail } = formatAction(entry.actionType, summary, nameById);
+	const entryKind = entryKindFor(entry.actionType, summary);
 	return {
 		seq: entry.seq,
 		id: entry.id,
@@ -305,6 +407,8 @@ export function hydrateHistoryEntry(
 		canUndo:
 			entry.revertedBySeq === null && entry.actionType !== "group.created",
 		createdAtMs: entry.createdAt,
+		entryKind,
+		nextAction: entryKind === "undo" ? "redo" : "undo",
 	};
 }
 

@@ -5,7 +5,7 @@ import { Effect, Schema } from "effect";
 import { cookies } from "next/headers";
 import type { MutationReceipt, PlaceholderMutationReceipt } from "@/do/types";
 import { requireCurrentUser } from "@/lib/current-user";
-import { db, query } from "@/lib/db";
+import { chunkArray, db, query } from "@/lib/db";
 import { callGroupDo } from "@/lib/group-do";
 import { ACTIVE_GROUP_COOKIE } from "@/lib/groups";
 import { user } from "@/lib/schema";
@@ -63,17 +63,21 @@ export async function createGroupAction(
 				new Set([currentUser.id, ...memberUserIds]),
 			);
 
-			const realUsers = yield* query("selectRealUsersById", () =>
-				db
-					.select({ id: user.id })
-					.from(user)
-					.where(
-						and(
-							inArray(user.id, membershipUserIds),
-							isNull(user.placeholderGroupId),
-						),
+			const realUsers = (
+				yield* Effect.forEach(chunkArray(membershipUserIds), (chunk) =>
+					query("selectRealUsersById", () =>
+						db
+							.select({ id: user.id })
+							.from(user)
+							.where(
+								and(
+									inArray(user.id, chunk),
+									isNull(user.placeholderGroupId),
+								),
+							),
 					),
-			);
+				)
+			).flat();
 			if (realUsers.length !== membershipUserIds.length) {
 				return yield* reject("One or more selected users do not exist");
 			}

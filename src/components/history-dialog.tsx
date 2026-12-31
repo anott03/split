@@ -14,30 +14,16 @@ import {
 	DialogTitle,
 	DialogTrigger,
 } from "@/components/ui/dialog";
-import type { HistoryActionType, HistoryEntityType } from "@/do/types";
+import type { HistoryActionType } from "@/do/types";
 import { formatRelativeDate } from "@/lib/format";
+import type { HydratedHistoryEntry } from "@/lib/history";
 import { runAction } from "@/lib/run-action";
 import type { ActionResult } from "@/lib/server-action";
 import { cn } from "@/lib/utils";
 
-export interface HistoryEntryItem {
-	seq: number;
-	id: string;
-	actorName: string;
-	actionType: HistoryActionType;
-	entityType: HistoryEntityType;
-	entityId: string;
-	label: string;
-	detail: string | null;
-	revertsSeq: number | null;
-	revertedBySeq: number | null;
-	canUndo: boolean;
-	createdAtMs: number;
-}
-
 export type HistoryDialogProps = {
 	groupName: string;
-	entries: HistoryEntryItem[];
+	entries: HydratedHistoryEntry[];
 	hasMore: boolean;
 	onUndo: (
 		historyEntryId: string,
@@ -50,23 +36,23 @@ export type HistoryDialogProps = {
 	onLoadMore?: (
 		beforeSeq: number,
 	) => Promise<
-		ActionResult<{ entries: HistoryEntryItem[]; hasMore: boolean }>
+		ActionResult<{ entries: HydratedHistoryEntry[]; hasMore: boolean }>
 	>;
 };
 
 type PageState = {
-	entriesSource: HistoryEntryItem[];
+	entriesSource: HydratedHistoryEntry[];
 	hasMoreSource: boolean;
-	older: HistoryEntryItem[];
+	older: HydratedHistoryEntry[];
 	hasMore: boolean;
 };
 
 function mergeEntries(
-	base: HistoryEntryItem[],
-	older: HistoryEntryItem[],
-): HistoryEntryItem[] {
+	base: HydratedHistoryEntry[],
+	older: HydratedHistoryEntry[],
+): HydratedHistoryEntry[] {
 	const seen = new Set<number>();
-	const merged: HistoryEntryItem[] = [];
+	const merged: HydratedHistoryEntry[] = [];
 	for (const entry of [...base, ...older]) {
 		if (seen.has(entry.seq)) continue;
 		seen.add(entry.seq);
@@ -109,7 +95,7 @@ export function HistoryDialog({
 	const visibleEntries = mergeEntries(entries, pageState.older);
 	const canLoadMore = pageState.hasMore && onLoadMore !== undefined;
 
-	async function handleUndo(entry: HistoryEntryItem) {
+	async function handleUndo(entry: HydratedHistoryEntry) {
 		setPendingId(entry.id);
 		const result = await runAction(() => onUndo(entry.id));
 		setPendingId(null);
@@ -118,7 +104,7 @@ export function HistoryDialog({
 			return;
 		}
 		toast.success(
-			entry.actionType === "undo" ? "Action redone" : "Action undone",
+			entry.nextAction === "redo" ? "Action redone" : "Action undone",
 		);
 		router.refresh();
 	}
@@ -179,8 +165,10 @@ export function HistoryDialog({
 						{visibleEntries.map((entry) => {
 							const createdAt = new Date(entry.createdAtMs);
 							const isReverted = entry.revertedBySeq !== null;
-							const isUndo = entry.actionType === "undo";
+							const entryKindBadge =
+								entry.entryKind === "action" ? null : entry.entryKind;
 							const isPending = pendingId === entry.id;
+							const isRedoAction = entry.nextAction === "redo";
 							return (
 								<li
 									key={entry.id}
@@ -194,9 +182,9 @@ export function HistoryDialog({
 											<span title={createdAt.toLocaleString()}>
 												{formatRelativeDate(createdAt)}
 											</span>
-											{isUndo ? (
+											{entryKindBadge !== null ? (
 												<span className="rounded-sm bg-muted px-1.5 py-0.5 text-[0.65rem] text-muted-foreground">
-													undo
+													{entryKindBadge}
 												</span>
 											) : null}
 											{isReverted ? (
@@ -227,17 +215,17 @@ export function HistoryDialog({
 											onClick={() => handleUndo(entry)}
 											disabled={pendingId !== null}
 											aria-label={
-												isUndo
+												isRedoAction
 													? `redo ${entry.label}`
 													: `undo ${entry.label}`
 											}
 										>
-											{isUndo ? <Redo2 /> : <Undo2 />}
+											{isRedoAction ? <Redo2 /> : <Undo2 />}
 											{isPending
-												? isUndo
+												? isRedoAction
 													? "redoing..."
 													: "undoing..."
-												: isUndo
+												: isRedoAction
 													? "redo"
 													: "undo"}
 										</Button>

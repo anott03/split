@@ -6,7 +6,7 @@ import {
 	type BalanceCalculation,
 	type BalanceSplit,
 } from "@/lib/balances";
-import { db, query } from "@/lib/db";
+import { chunkArray, db, query } from "@/lib/db";
 import type {
 	ExpenseRow,
 	SettlementRow,
@@ -61,16 +61,20 @@ export function loadGroupDashboard(
 			(id) => !realUsersMap.has(id),
 		);
 		if (missingIds.length > 0) {
-			const missingUsers = yield* query("selectMissingUsersById", () =>
-				db
-					.select({
-						id: user.id,
-						name: user.name,
-						email: user.email,
-					})
-					.from(user)
-					.where(inArray(user.id, missingIds)),
-			);
+			const missingUsers = (
+				yield* Effect.forEach(chunkArray(missingIds), (chunk) =>
+					query("selectMissingUsersById", () =>
+						db
+							.select({
+								id: user.id,
+								name: user.name,
+								email: user.email,
+							})
+							.from(user)
+							.where(inArray(user.id, chunk)),
+					),
+				)
+			).flat();
 			for (const summary of missingUsers) {
 				realUsersMap.set(summary.id, summary);
 			}

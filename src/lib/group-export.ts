@@ -1,7 +1,7 @@
 import { inArray } from "drizzle-orm";
 import { Data, Effect } from "effect";
 import type { DoErrorCode, GroupExportWire } from "@/do/types";
-import { db, query } from "@/lib/db";
+import { chunkArray, db, query } from "@/lib/db";
 import { callGroupDoRaw } from "@/lib/group-do";
 import { buildNameMap } from "@/lib/history";
 import { user } from "@/lib/schema";
@@ -68,12 +68,16 @@ export const loadGroupExport = Effect.fn("groups.loadGroupExport")(function* (
 	const referencedIds = result.data.referencedRealUserIds;
 	const realUsers =
 		referencedIds.length > 0
-			? yield* query("selectExportUserNames", () =>
-					db
-						.select({ id: user.id, name: user.name })
-						.from(user)
-						.where(inArray(user.id, referencedIds)),
-				)
+			? (
+					yield* Effect.forEach(chunkArray(referencedIds), (chunk) =>
+						query("selectExportUserNames", () =>
+							db
+								.select({ id: user.id, name: user.name })
+								.from(user)
+								.where(inArray(user.id, chunk)),
+						),
+					)
+				).flat()
 			: [];
 	const nameById = buildNameMap(realUsers, result.data.placeholders);
 	const nameFor = (id: string) => nameById.get(id) ?? "Unknown user";
