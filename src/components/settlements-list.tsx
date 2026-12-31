@@ -12,13 +12,15 @@ import { deleteSettlementAction } from "@/lib/expenses-actions";
 import { runAction } from "@/lib/run-action";
 import type { SettlementRow } from "@/lib/expenses";
 import { formatCents, formatRelativeDate } from "@/lib/format";
+import { showUndoToast } from "@/lib/undo-toast";
 import { cn } from "@/lib/utils";
 
 type Props = {
 	settlements: SettlementRow[];
+	groupId: string;
 };
 
-export function SettlementsList({ settlements }: Props) {
+export function SettlementsList({ settlements, groupId }: Props) {
 	const router = useRouter();
 	const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
 	// Collapsed by default to keep expenses above the fold.
@@ -26,13 +28,20 @@ export function SettlementsList({ settlements }: Props) {
 
 	async function handleDelete(id: string) {
 		setPendingDeleteId(id);
-		const result = await runAction(() => deleteSettlementAction(id));
+		const result = await runAction(() =>
+			deleteSettlementAction({ groupId, id }),
+		);
 		setPendingDeleteId(null);
 		if (!result.ok) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Settlement deleted");
+		showUndoToast({
+			message: "Settlement deleted",
+			groupId,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		router.refresh();
 	}
 

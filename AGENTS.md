@@ -2,16 +2,16 @@
 
 ## Project Shape
 - Single-package `pnpm` app: Next.js 16 App Router + React 19, deployed to Cloudflare Workers by Alchemy v2 (`alchemy.run.ts`, `Cloudflare.Website.Nextjs`, which builds through OpenNext).
-- Runtime data is Cloudflare D1 via Drizzle; the schema source of truth is `src/lib/schema.ts`.
-- Main app flow: `src/app/page.tsx` resolves the Cloudflare Access user via `getCurrentUser()`, loads the active group/expenses/balances, and renders `src/components/dashboard.tsx`.
-- Server mutations live in `src/lib/*-actions.ts` and must validate the current user (`requireCurrentUser`) plus group membership (`requireGroupMember`) before touching D1.
+- Runtime data is split between central Cloudflare D1 via Drizzle (`src/lib/schema.ts`) and one SQLite-backed `GroupLedger` Durable Object per group (`src/do/schema.ts`).
+- Main app flow: `src/app/page.tsx` resolves the Cloudflare Access user via `getCurrentUser()`, resolves the active group, loads the group snapshot from the `GroupLedger` DO via `loadGroupDashboard()` (`src/lib/group-snapshot.ts`, hydrating real-user names from D1), and renders `src/components/dashboard.tsx`. If the D1 directory is stale and the DO rejects with `ActionRejected`, the page tries the user's remaining groups before falling back to `NoGroupEmptyState`.
+- Server mutations live in `src/lib/*-actions.ts`; they validate the current user (`requireCurrentUser`), then call `GroupLedger` RPCs through `callGroupDo()` (`src/lib/group-do.ts`). The DO enforces active membership inside its transaction; D1 is only queried for real-user existence/names and directory reads.
 
 ## Commands
 - Install/use dependencies with `pnpm`; `pnpm-lock.yaml` is the lockfile.
-- Dev server: `pnpm dev` runs `alchemy dev` (`next dev` in HMR mode with bindings proxied onto `getCloudflareContext()`, using the preview D1/Flagship lookups).
+- Dev server: `pnpm dev` runs `alchemy dev` (`next dev` in HMR mode with bindings proxied onto `getCloudflareContext()`), using a local managed D1 (`LocalDB`, migrated from `./drizzle`) plus local `GroupLedger` DOs. See `scripts/seed-local-dev.sql` for sample data.
 - Reliable local verification: `pnpm exec tsc --noEmit` and `pnpm build`.
 - Plan/deploy: `pnpm plan` / `pnpm run deploy` (stage `prod`; bare `pnpm deploy` is pnpm's built-in workspace command, not the script), `pnpm plan:preview` / `pnpm deploy:preview` (stage `preview`), `pnpm plan:access` / `pnpm deploy:access` (stage `access`). Never deploy without explicit permission; run the matching plan first.
-- Migrations: `pnpm db:generate` writes SQL into `drizzle/`. `drizzle/0000_baseline.sql` reflects the schema that already exists in the deployed databases.
+- Migrations: `pnpm db:generate` writes D1 SQL into `drizzle/`; DO SQLite migrations live in `src/do/migrations.ts`. `drizzle/0000_baseline.sql` reflects the schema that already exists in the deployed databases.
 
 ## Current Tooling Gotchas
 - `pnpm lint` is not a valid verification step right now: the script is `next lint`, which fails under this Next version by treating `lint` as a project directory.
@@ -20,11 +20,12 @@
 
 ## Cloudflare / Alchemy Notes
 - Stages: `prod` manages the `split` Worker and `split.twdl.us` domain; `preview` deploys a Worker Preview of `split`; `access` owns the Cloudflare Access application; `dev_*` (from `alchemy dev`) is local only. Other stage names throw.
-- Deployed D1 databases and Flagship apps are bound with `.lookup(...)`: Alchemy never creates, migrates, updates, or deletes them. Do not convert them into managed resources; they hold production data.
+- Deployed D1 databases and Flagship apps are bound with `.lookup(...)`: Alchemy never creates, migrates, updates, or deletes them. Do not convert them into managed resources; they hold production data. Prod/preview D1 remain `.lookup(...)`; only `dev_*` stages use the managed `LocalDB` (migrated from `./drizzle`).
 - State lives in the Cloudflare state store (`Cloudflare.state()`); the first `plan`/`deploy` bootstraps an `alchemy-state-store` Worker in the account.
 - The `split` Worker (prod and preview URLs) is gated by the `split` Access application, deployed by the `access` stage via `worker`/`preview_worker` destinations: "everyone" policy, one-time PIN IdP only (looked up, not managed). The app stages look the application up by name to bind `ACCESS_AUD`, so deploy `access` first. The `access` stage also owns `split-public-assets`, a path-scoped bypass app for the PWA files (`PUBLIC_ASSET_PATHS` in `alchemy.run.ts`) on `split.twdl.us`; keep that list limited to static files with no user data.
 - Client components must call server actions through `runAction()` (`src/lib/run-action.ts`), which reloads the page into the Access login when the session has expired.
-- The D1 binding is named `DB`; `src/lib/db.ts` lazily proxies Drizzle because bindings are only available in request scope on Workers.
+- The D1 binding is named `DB`; `src/lib/db.ts` lazily proxies Drizzle because bindings are only available in request scope on Workers. The group DO namespace binding is `GROUP_LEDGER`, accessed through `getCloudflareContext().env.GROUP_LEDGER` in `src/lib/group-do.ts`.
+- `GroupDoWorker` (`src/do/worker.ts`) hosts the `GroupLedger` Durable Object (`src/do/group-ledger.ts`); `Website` binds `GROUP_LEDGER` via a cross-script `Cloudflare.DurableObject<GroupLedger>("GroupLedger", { scriptName: groupDo.workerName })`. In `prod`/`preview`, `GroupDoWorker` gets the matching `.lookup(...)` D1 database; in `dev_*` stages both workers share the managed `LocalDB`.
 - `cloudflare-env.d.ts` extends `CloudflareEnv` with `WebsiteEnv` inferred from `alchemy.run.ts`; add bindings there, not by hand. Runtime types come from `@cloudflare/workers-types`.
 
 ## Auth
@@ -35,6 +36,13 @@
 - The account dialog (`src/components/account-settings-dialog.tsx`, actions in `src/lib/account-actions.ts`) edits the user's name and starts email changes. It opens automatically for newly created users, whose default name is the email's local part.
 - Email changes are verified through Access: `requestEmailChangeAction` stores `pending_email` with a 1-hour `pending_email_expires_at`. When someone signs in with an email that has no `user` row but matches an unexpired pending email, `getCurrentUser()` returns `pending-email-claim` and `src/components/email-claim.tsx` asks them to confirm before the account's `email` is switched. The signed-in email is never auto-applied without that confirmation.
 
+## Group Durable Object Architecture (v2)
+- Central D1 (`src/lib/schema.ts`) owns real users (`user`, `user_data`) and the group directory projection (`app_group`, `group_member` for real users only). Legacy `expense`, `expense_split`, and `user.placeholder_group_id` remain temporarily for zero-downtime lazy D1-to-DO import (`lazyImportGroupFromD1` in `src/do/d1-sync.ts` runs on first DO access for a group).
+- Per-group SQLite Durable Object `GroupLedger` (`src/do/group-ledger.ts`, hosted by `GroupDoWorker` in `alchemy.run.ts`, bound as `GROUP_LEDGER` via cross-script binding on `Website`) owns authoritative group membership, group-local placeholders, expenses, splits, settlements, and bounded action history (200 entries, `MAX_HISTORY_ENTRIES`). Snapshot reads go through `getGroupSnapshot` (`src/lib/group-snapshot.ts`).
+- Action history & undo: mutations append history entries; any active member can undo/redo via `undoGroupAction` (`src/lib/history-actions.ts`; undoing an undo is a redo), with strict conflict blocking on concurrent edits. Undo toasts (`src/lib/undo-toast.ts`) and `HistoryDialog` (`src/components/history-dialog.tsx` / `src/components/group-history-button.tsx`) expose undo and paginated history via `listGroupHistoryAction`.
+- Directory sync: `GroupLedger` updates D1 `app_group`/`group_member` after membership/name changes (`syncDirectoryToD1`) and schedules a DO `alarm()` retry on transient failure (5s after a failed sync, rescheduled every 30s while still out of sync).
+- Local dev (`pnpm dev` / `alchemy dev`) uses a local managed D1 (`LocalDB`, migrated from `./drizzle`) plus local `GroupLedger` DOs; `scripts/seed-local-dev.sql` provides sample data (including legacy D1 rows to exercise lazy import). Prod/preview D1 remain `.lookup(...)` (never managed).
+
 ## Telemetry
 - Telemetry is owned by Cloudflare Workers Observability (Logs + Traces, enabled in `alchemy.run.ts`). `runEffect()` (`src/lib/telemetry.ts`) installs a tracer that mirrors Effect spans into `ctx.tracing`, so they nest with Cloudflare's automatic D1/fetch spans, plus a logger that writes structured objects to the console for Workers Logs. Never call `Effect.runPromise` directly in request code, or spans and structured logs are lost. `ctx.tracing` needs compatibility date >= 2026-07-28; it doesn't exist under `next dev`, where spans stay local.
 - Server actions wrap their body in `runServerAction(name, effect)` (`src/lib/server-action.ts`), which creates the `action <name>` server span. Fail with `reject("message")` (or `decodeInput`/`requireGroupMember`) for user-facing errors: they become `{ ok: false, error }` and are not span errors. Any other failure is logged, marks the span as failed, and is rethrown.
@@ -43,7 +51,7 @@
 
 ## App Conventions
 - Group selection is stored in the `split.active_group` HTTP-only cookie; use helpers in `src/lib/groups.ts` instead of duplicating cookie logic.
-- People not on Split yet are placeholder `user` rows with `placeholder_group_id` set (scoped to one group, synthetic `@split.invalid` email). `listAllUsers()` excludes them. `assignPlaceholderAction` merges a placeholder's splits and payments into a real user, adds that user to the group, and deletes the placeholder.
-- `GET /api/groups/[groupId]/export` (`src/app/api/groups/[groupId]/export/route.ts`, query in `src/lib/group-export.ts`) streams a group's transactions as CSV. It authenticates with the read-only `getExistingSignedInUser()` (never provisions accounts) and enforces membership inside the export query, so non-members get 404. Route handlers run their Effect through `runEffect()` inside a `server` span, like the page.
-- Expenses and settlements share the `expense` table; settlements are rows with `kind === "settlement"` plus a single split row.
+- People not on Split yet are group-local placeholders stored in the `GroupLedger` DO (`placeholder` table), not central D1. `listAllUsers()` excludes legacy placeholder `user` rows (`placeholder_group_id` set), which remain in D1 only for lazy import of pre-v2 data. `assignPlaceholderAction` is a DO RPC that merges the placeholder's splits and payments into a real user, adds that user to the group, and marks the placeholder assigned; it is undoable.
+- `GET /api/groups/[groupId]/export` (`src/app/api/groups/[groupId]/export/route.ts`, query in `src/lib/group-export.ts`) streams a group's transactions as CSV. It authenticates with the read-only `getExistingSignedInUser()` (never provisions accounts) and reads the group ledger from the DO (`loadGroupExport`), which enforces membership, so non-members get 404. Route handlers run their Effect through `runEffect()` inside a `server` span, like the page.
+- Expenses and settlements share the DO `expense` table; settlements are rows with `kind === "settlement"` plus a single split row. Legacy D1 `expense`/`expense_split` rows are kept temporarily only for lazy import.
 - UI uses shadcn/base-nova aliases from `components.json` (`@/components`, `@/components/ui`, `@/lib`, `@/hooks`) and Tailwind v4 imports in `src/app/globals.css`.

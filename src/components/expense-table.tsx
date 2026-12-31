@@ -37,6 +37,7 @@ import type { ExpenseRow, UserSummary } from "@/lib/expenses";
 import { deleteExpenseAction } from "@/lib/expenses-actions";
 import { runAction } from "@/lib/run-action";
 import { formatCents, formatRelativeDate } from "@/lib/format";
+import { showUndoToast } from "@/lib/undo-toast";
 
 type Props = {
 	expenses: ExpenseRow[];
@@ -63,13 +64,18 @@ export function ExpenseTable({
 
 	async function handleDelete(id: string) {
 		setPendingDeleteId(id);
-		const result = await runAction(() => deleteExpenseAction(id));
+		const result = await runAction(() => deleteExpenseAction({ groupId, id }));
 		setPendingDeleteId(null);
 		if (!result.ok) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Expense deleted");
+		showUndoToast({
+			message: "Expense deleted",
+			groupId,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		router.refresh();
 	}
 

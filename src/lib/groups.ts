@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { db } from "@/lib/db";
 import { group, groupMember, user } from "@/lib/schema";
@@ -20,10 +20,6 @@ export type GroupMember = {
 };
 
 export class ListAllUsersError extends Data.TaggedError("ListAllUsersError")<{
-    readonly cause: unknown;
-}> {}
-
-export class ListGroupMembersError extends Data.TaggedError("ListGroupMembersError")<{
     readonly cause: unknown;
 }> {}
 
@@ -81,28 +77,6 @@ export function isGroupMember(userId: string, groupId: string) {
         return rows.length > 0;
     }).pipe(
         Effect.withSpan("isGroupMember", { attributes: { "enduser.id": userId, "split.group.id": groupId } }),
-    );
-}
-
-/**
- * List all members of a group, sorted by name.
- */
-export function listGroupMembers(groupId: string) {
-    return Effect.tryPromise({
-        try: (): Promise<GroupMember[]> => db
-            .select({
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                isPlaceholder: isNotNull(user.placeholderGroupId).mapWith(Boolean),
-            })
-            .from(groupMember)
-            .innerJoin(user, eq(user.id, groupMember.userId))
-            .where(eq(groupMember.groupId, groupId))
-            .orderBy(asc(user.name)),
-        catch: (cause) => new ListGroupMembersError({ cause }),
-    }).pipe(
-        Effect.withSpan("listGroupMembers", { attributes: { "split.group.id": groupId } }),
     );
 }
 

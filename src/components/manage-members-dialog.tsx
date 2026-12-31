@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Download, Settings, UserCheck, UserMinus, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { runAction } from "@/lib/run-action";
+import { showUndoToast } from "@/lib/undo-toast";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -69,7 +70,15 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Member added");
+		showUndoToast({
+			message: "Member added",
+			groupId: group.id,
+			historyEntryId:
+				result.data && "historyEntryId" in result.data
+					? result.data.historyEntryId
+					: undefined,
+			onUndone: () => router.refresh(),
+		});
 		setSelectedToAdd("");
 		router.refresh();
 	}
@@ -87,7 +96,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success(`${name} added`);
+		showUndoToast({
+			message: `${name} added`,
+			groupId: group.id,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		setPlaceholderName("");
 		router.refresh();
 	}
@@ -107,7 +121,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Transactions assigned");
+		showUndoToast({
+			message: "Transactions assigned",
+			groupId: group.id,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		setAssigningId(null);
 		setAssignTarget("");
 		router.refresh();
@@ -126,7 +145,12 @@ export function ManageMembersDialog({ group, members, allUsers }: Props) {
 			toast.error(result.error);
 			return;
 		}
-		toast.success("Member removed");
+		showUndoToast({
+			message: "Member removed",
+			groupId: group.id,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		router.refresh();
 	}
 

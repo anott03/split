@@ -5,6 +5,7 @@ import type {
 	UserSummary,
 } from "@/lib/expenses";
 import type { GroupMember, GroupSummary } from "@/lib/groups";
+import type { HydratedHistoryEntry } from "@/lib/history";
 import {
 	AccountSettingsDialog,
 	type AccountSettings,
@@ -12,6 +13,7 @@ import {
 import { BalancesPanel } from "@/components/balances-panel";
 import { CreateGroupDialog } from "@/components/create-group-dialog";
 import { ExpenseList } from "@/components/expense-list";
+import { GroupHistoryButton } from "@/components/group-history-button";
 import { GroupSwitcher } from "@/components/group-switcher";
 import { ManageMembersDialog } from "@/components/manage-members-dialog";
 import { SettlementsList } from "@/components/settlements-list";
@@ -28,6 +30,9 @@ type Props = {
 	expenses: ExpenseRow[];
 	balanceCalculation: BalanceCalculation;
 	settlements: SettlementRow[];
+	history: HydratedHistoryEntry[];
+	hasMoreHistory: boolean;
+	placeholderNames: Record<string, string>;
 };
 
 export function Dashboard({
@@ -40,6 +45,9 @@ export function Dashboard({
 	expenses,
 	balanceCalculation,
 	settlements,
+	history,
+	hasMoreHistory,
+	placeholderNames,
 }: Props) {
 	return (
 		<main className="min-h-screen bg-stone-200 font-mono text-stone-900 dark:bg-background dark:text-foreground">
@@ -72,6 +80,13 @@ export function Dashboard({
 						allUsers={allUsers}
 						currentUserId={currentUser.id}
 					/>
+					<GroupHistoryButton
+						groupId={activeGroup.id}
+						groupName={activeGroup.name}
+						entries={history}
+						hasMore={hasMoreHistory}
+						placeholderNames={placeholderNames}
+					/>
 				</div>
 
 				<BalancesPanel
@@ -80,7 +95,10 @@ export function Dashboard({
 					groupId={activeGroup.id}
 				/>
 
-				<SettlementsList settlements={settlements} />
+				<SettlementsList
+					settlements={settlements}
+					groupId={activeGroup.id}
+				/>
 
 				<ExpenseList
 					expenses={expenses}

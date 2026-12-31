@@ -19,13 +19,13 @@ const exportGroup = (groupId: string) =>
 			return textResponse("Not signed in", 401);
 		}
 
-		// Membership is enforced inside the query: non-members get no rows.
-		const rows = yield* loadGroupExport(groupId, currentUser.id);
-		const first = rows[0];
-		if (!first) {
+		// Membership is enforced by the GroupLedger DO: non-members get null.
+		const result = yield* loadGroupExport(groupId, currentUser.id);
+		if (!result) {
 			yield* Effect.annotateCurrentSpan("http.response.status_code", 404);
 			return textResponse("Group not found", 404);
 		}
+		const { groupName, rows } = result;
 
 		const transactions = new Set(rows.flatMap((row) => (row.id === null ? [] : [row.id])));
 		yield* Effect.annotateCurrentSpan({
@@ -44,7 +44,7 @@ const exportGroup = (groupId: string) =>
 			headers: {
 				...privateHeaders,
 				"Content-Type": "text/csv; charset=utf-8",
-				"Content-Disposition": `attachment; filename="${groupExportFilename(first.groupName)}"`,
+				"Content-Disposition": `attachment; filename="${groupExportFilename(groupName)}"`,
 				"X-Content-Type-Options": "nosniff",
 			},
 		});

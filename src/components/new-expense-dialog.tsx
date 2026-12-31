@@ -48,6 +48,7 @@ import {
 	updateExpenseAction,
 } from "@/lib/expenses-actions";
 import { runAction } from "@/lib/run-action";
+import { showUndoToast } from "@/lib/undo-toast";
 import type { ExpenseRow, UserSummary } from "@/lib/expenses";
 import {
 	distributeEqually,
@@ -417,7 +418,12 @@ function ExpenseDialog({
 			return;
 		}
 
-		toast.success(isEditing ? "Expense updated" : "Expense added");
+		showUndoToast({
+			message: isEditing ? "Expense updated" : "Expense added",
+			groupId,
+			historyEntryId: result.data?.historyEntryId,
+			onUndone: () => router.refresh(),
+		});
 		reset(getDefaultValues());
 		setOpen(false);
 		router.refresh();
